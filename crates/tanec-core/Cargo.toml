@@ -1,0 +1,19 @@
+[package]
+name = "tanec-core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+cli = ["dep:image"]
+
+[dependencies]
+sha2 = "0.10"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"], optional = true }
+
+[[bin]]
+name = "tanec-read"
+path = "src/bin/tanec-read.rs"
+required-features = ["cli"]
