@@ -194,18 +194,20 @@ def add_product_checks(
     return grid + column_checks
 
 
-def encode_payload(
-    data: bytes, block_cols: int = DEFAULT_BLOCK_COLS, *, scramble: bool = True
-) -> list[int]:
-    """Frame and encode a payload into a row-major grid of 60-bit values."""
-    data_cols = _data_cols(block_cols)
+def _encode_data_blocks(data: bytes, data_cols: int, scramble: bool) -> list[int]:
     frame = len(data).to_bytes(_LENGTH_BYTES, "big") + data
     frame += crc32c(frame).to_bytes(_CRC_BYTES, "big")
     blocks, _ = pack_bytes(frame)
     blocks.extend([0] * (-len(blocks) % data_cols))
     # XOR on the packed blocks is equivalent to scrambling the padded bitstream.
-    if scramble:
-        blocks = _scramble_blocks(blocks)
+    return _scramble_blocks(blocks) if scramble else blocks
+
+
+def encode_payload(
+    data: bytes, block_cols: int = DEFAULT_BLOCK_COLS, *, scramble: bool = True
+) -> list[int]:
+    """Frame and encode a payload into a row-major grid of 60-bit values."""
+    blocks = _encode_data_blocks(data, _data_cols(block_cols), scramble)
     return add_product_checks(blocks, block_cols)
 
 
@@ -251,13 +253,15 @@ def _correct_single_error(
     return all(_line_xor(grid, line) == 0 for line in (*rows, *cols))
 
 
-def _read_frame(grid: Sequence[int], block_cols: int, scramble: bool) -> bytes:
-    blocks = [
-        grid[pos] for pos in range(len(grid) - block_cols) if pos % block_cols != block_cols - 1
-    ]
+def _read_data_frame(
+    blocks: Sequence[int], data_cols: int, scramble: bool, *, check_padding: bool = True
+) -> bytes:
     if scramble:
         blocks = _scramble_blocks(blocks)
     partial_byte_bits = len(blocks) * BLOCK_BITS % 8
+    if partial_byte_bits and not check_padding:
+        # The CRC-only control ignores bits outside the frame.
+        blocks = [*blocks[:-1], blocks[-1] & ~((1 << partial_byte_bits) - 1)]
     try:
         padded = unpack_bytes(blocks, partial_byte_bits)
     except ValueError as exc:
@@ -266,16 +270,23 @@ def _read_frame(grid: Sequence[int], block_cols: int, scramble: bool) -> bytes:
     payload_size = int.from_bytes(padded[:_LENGTH_BYTES], "big")
     payload_end = _LENGTH_BYTES + payload_size
     frame_end = payload_end + _CRC_BYTES
-    row_bits = (block_cols - 1) * BLOCK_BITS
+    row_bits = data_cols * BLOCK_BITS
     expected_rows = (frame_end * 8 + row_bits - 1) // row_bits
-    if frame_end > len(padded) or expected_rows != len(grid) // block_cols - 1:
+    if frame_end > len(padded) or (check_padding and expected_rows != len(blocks) // data_cols):
         raise DecodeError("invalid_structure", "payload length does not match the grid")
     expected_crc = int.from_bytes(padded[payload_end:frame_end], "big")
     if crc32c(padded[:payload_end]) != expected_crc:
         raise DecodeError("crc_mismatch", "CRC-32C mismatch")
-    if any(padded[frame_end:]):
+    if check_padding and any(padded[frame_end:]):
         raise DecodeError("invalid_structure", "nonzero frame padding")
     return padded[_LENGTH_BYTES:payload_end]
+
+
+def _read_frame(grid: Sequence[int], block_cols: int, scramble: bool) -> bytes:
+    blocks = [
+        grid[pos] for pos in range(len(grid) - block_cols) if pos % block_cols != block_cols - 1
+    ]
+    return _read_data_frame(blocks, block_cols - 1, scramble)
 
 
 def decode_payload(
