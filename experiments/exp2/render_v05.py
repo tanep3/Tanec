@@ -6,21 +6,32 @@ printer width, plus ground-truth cell grids. A digital self-check then
 re-reads the rendered grid (band detection via P correlation, number
 readback, data decode) to validate format consistency.
 """
-import json, sys
-sys.path.insert(0, "../exp1"); sys.path.insert(0, ".")
+import json
+from pathlib import Path
+import sys
+
 from PIL import Image
-import tanec_core, tanec_cells, interleave, syncband
+
+if __package__:
+    from ..exp1 import interleave, tanec_cells, tanec_core
+    from . import syncband
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "exp1"))
+    import interleave
+    import syncband
+    import tanec_cells
+    import tanec_core
 
 PAYLOAD = (b"TANEC-EXP2 v0.5 sync test 2026-12-03. " * 140)[:5000]
 BLOCK_COLS = 23
 
-ranks = tanec_core.encode_payload(PAYLOAD, BLOCK_COLS)
-n_data_rows = len(ranks) // BLOCK_COLS
-order = interleave.permutation(n_data_rows, BLOCK_COLS)
-ranks_p = interleave.permute(ranks, order)
-data_cells = tanec_cells.ranks_to_cells(ranks_p, BLOCK_COLS)
 
 def build_grid(K):
+    ranks = tanec_core.encode_payload(PAYLOAD, BLOCK_COLS)
+    n_data_rows = len(ranks) // BLOCK_COLS
+    order = interleave.permutation(n_data_rows, BLOCK_COLS)
+    ranks_p = interleave.permute(ranks, order)
+    data_cells = tanec_cells.ranks_to_cells(ranks_p, BLOCK_COLS)
     slots = [("start", syncband.start_band())]
     sync_idx = 0
     for r in range(n_data_rows):
@@ -84,25 +95,33 @@ def self_check(slots, grid):
             assert n is not None and c > 0.99
             kinds.append(f"sync{n}"); nums.append(n)
     assert nums == list(range(len(nums))), nums
-    assert len(data_rows) == n_data_rows * 8
+    assert len(data_rows) % 8 == 0
+    n_data_rows = len(data_rows) // 8
     got_ranks = []
     for br in range(n_data_rows):
         for bc in range(BLOCK_COLS):
             block = [row[bc * 8:(bc + 1) * 8] for row in data_rows[br * 8:(br + 1) * 8]]
             got_ranks.append(tanec_cells.pattern_to_rank(block))
+    order = interleave.permutation(n_data_rows, BLOCK_COLS)
     inv = interleave.inverse_permutation(order)
     back = tanec_core.decode_payload(interleave.permute(got_ranks, inv), BLOCK_COLS, set())
     assert back == PAYLOAD
     return kinds
 
-results = {}
-for K in (4, 8, 16):
-    slots, grid = build_grid(K)
-    kinds = self_check(slots, grid)
-    m = render(grid, 3, 576, 4, 3, f"out/v05_k{K}_m02s.png")
-    l = render(grid, 2, 384, 4, 2, f"out/v05_k{K}_lily.png")
-    with open(f"out/v05_k{K}_grid.json", "w") as f:
-        json.dump({"K": K, "slots": kinds, "cell_rows": len(grid), "payload_len": len(PAYLOAD)}, f)
-    results[K] = {"slots": len(slots), "cell_rows": len(grid), "m02s": m, "lily": l}
-    print(f"K={K}: slots={len(slots)} cell_rows={len(grid)} m02s={m} lily={l} self-check OK")
-print("payload rows:", n_data_rows, "all variants OK")
+
+def main():
+    results = {}
+    for K in (4, 8, 16):
+        slots, grid = build_grid(K)
+        kinds = self_check(slots, grid)
+        m = render(grid, 3, 576, 4, 3, f"out/v05_k{K}_m02s.png")
+        l = render(grid, 2, 384, 4, 2, f"out/v05_k{K}_lily.png")
+        with open(f"out/v05_k{K}_grid.json", "w") as f:
+            json.dump({"K": K, "slots": kinds, "cell_rows": len(grid), "payload_len": len(PAYLOAD)}, f)
+        results[K] = {"slots": len(slots), "cell_rows": len(grid), "m02s": m, "lily": l}
+        print(f"K={K}: slots={len(slots)} cell_rows={len(grid)} m02s={m} lily={l} self-check OK")
+    print("payload rows:", kinds.count("data"), "all variants OK")
+
+
+if __name__ == "__main__":
+    main()
