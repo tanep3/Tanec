@@ -1,3 +1,13 @@
 [workspace]
-members = ["crates/tanec-core"]
+members = ["crates/tanec-core", "crates/tanec-wasm"]
 resolver = "2"
+
+# Production profile for the browser WASM build (crates/tanec-wasm).
+# Kept separate from the default release profile so native CLI builds
+# are unaffected.
+[profile.wasm-release]
+inherits = "release"
+lto = true
+opt-level = "s"
+codegen-units = 1
+panic = "abort"

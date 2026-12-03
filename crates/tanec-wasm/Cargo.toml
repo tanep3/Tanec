@@ -1,0 +1,12 @@
+[package]
+name = "tanec-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Browser WASM wrapper for the Tanec photo reader (tanec-core). Raw extern-C exports; the page passes grayscale pixels in and gets container bytes out."
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+tanec-core = { path = "../tanec-core" }
