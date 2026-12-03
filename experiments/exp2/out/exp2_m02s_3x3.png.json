@@ -1,0 +1,11 @@
+{
+ "payload_len": 290,
+ "block_cols": 23,
+ "blocks": 69,
+ "cell_rows": 24,
+ "cell_cols": 184,
+ "cell_dots": 3,
+ "image": "out/exp2_m02s_3x3.png",
+ "interleave": "splitmix64",
+ "product_checks": true
+}
