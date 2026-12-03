@@ -1,0 +1,14 @@
+{
+ "payload_len": 290,
+ "block_cols": 23,
+ "blocks": 69,
+ "cell_rows": 24,
+ "cell_cols": 184,
+ "cell_dots": 2,
+ "canvas": [
+  384,
+  76
+ ],
+ "printer_class": "384 dots / 203 dpi (Lily Print)",
+ "interleave": "splitmix64"
+}
