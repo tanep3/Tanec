@@ -41,4 +41,6 @@ Tanec を使う Web アプリを、サンプルアプリケーションとして
 
 ## ライセンス
 
-MIT License. Copyright (c) 2026 Tane Channel Technology.
+Tanec はデュアルライセンスです。**MIT License**（`LICENSE-MIT`）または **Apache License 2.0**（`LICENSE-APACHE`）のどちらか一方を選んで利用できます（SPDX 表記：`MIT OR Apache-2.0`）。この条件は、本リポジトリのソースコード・仕様書・公式採番簿のすべてに適用されます。Copyright (c) 2026 Tane Channel Technology.
+
+方針：Tane Channel Technology は、Tanec の仕様に準拠した実装に対して、自らが保有する特許を理由とする権利行使を行わず、ロイヤルティフリーでの利用・独立実装を歓迎します（これは方針の表明であり、第三者の権利や法的保証に関するものではありません）。
