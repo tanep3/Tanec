@@ -54,84 +54,96 @@
       "description": "Declarative presentation program (container spec section 7). At most one per document.",
       "id": "0x0001",
       "name": "program",
-      "status": "provisional"
+      "status": "provisional",
+      "spec": "formats/program.md"
     },
     {
       "category": "system",
       "description": "Digital signature. Scheme undecided; ID reserved.",
       "id": "0x0002",
       "name": "signature",
-      "status": "reserved"
+      "status": "reserved",
+      "spec": "formats/signature.md"
     },
     {
       "category": "system",
       "description": "Full in-document metadata (title, author, created, description).",
       "id": "0x0005",
       "name": "metadata",
-      "status": "provisional"
+      "status": "provisional",
+      "spec": "formats/metadata.md"
     },
     {
       "category": "text",
       "description": "Plain UTF-8 text.",
       "id": "0x0101",
       "name": "utf8-text",
-      "status": "provisional"
+      "status": "provisional",
+      "spec": "formats/utf8-text.md"
     },
     {
       "category": "binary",
       "description": "Opaque bytes, stored and extracted as-is.",
       "id": "0x0201",
       "name": "raw-binary",
-      "status": "provisional"
+      "status": "provisional",
+      "spec": "formats/raw-binary.md"
     },
     {
       "category": "binary",
       "description": "Generic file with a header carrying MIME type and file name, plus body. The file name is a save suggestion only, never a path to interpret unconditionally.",
       "id": "0x0202",
       "name": "generic-file",
-      "status": "provisional"
+      "status": "provisional",
+      "spec": "formats/generic-file.md"
     },
     {
       "category": "audio",
       "description": "Codec2 voice parameters. Mode (e.g. 1200/3200/700C) is carried as a segment attribute in the trailer, not as separate type IDs.",
       "id": "0x0301",
       "name": "codec2",
-      "status": "provisional"
+      "status": "provisional",
+      "spec": "formats/codec2.md"
     },
     {
       "category": "audio",
       "description": "MP3 audio.",
       "id": "0x0302",
       "name": "mp3",
-      "status": "provisional"
+      "status": "provisional",
+      "spec": "formats/mp3.md"
     },
     {
       "category": "audio",
       "description": "Compressed MML / performance token stream.",
       "id": "0x0303",
       "name": "compressed-mml",
-      "status": "provisional"
+      "status": "provisional",
+      "spec": "formats/compressed-mml.md"
     },
     {
       "category": "image",
       "description": "AVIF still image.",
       "id": "0x0401",
       "name": "avif",
-      "status": "provisional"
+      "status": "provisional",
+      "spec": "formats/avif.md"
     },
     {
       "category": "video",
-      "description": "MP4 container video. Storage profile to be defined.",
+      "description": "AV1 video. FIRST candidate for video verification (decided 2026-12-03); storage format to be defined. Verification deferred until effective capacity is measured.",
       "id": "0x0501",
-      "name": "mp4",
-      "status": "provisional"
+      "name": "av1",
+      "status": "candidate",
+      "spec": "formats/av1.md"
     },
     {
       "category": "video",
-      "description": "Candidate slot for a high-efficiency video format (e.g. AV1). Storage format undecided.",
+      "description": "MP4 container video. Second candidate (wide player support). Storage profile to be defined.",
       "id": "0x0502",
-      "name": "high-efficiency-video",
-      "status": "candidate"
+      "name": "mp4",
+      "status": "candidate",
+      "spec": "formats/mp4.md"
     }
   ],
   "trailer_item_types": [
@@ -139,27 +151,38 @@
       "description": "List of (type ID, stream offset, length) for every segment, in stream order.",
       "id": "0x0001",
       "name": "segment-catalog",
-      "status": "provisional"
+      "status": "provisional",
+      "spec": "formats/trailer-segment-catalog.md"
     },
     {
       "description": "Hash of the document content, excluding this item itself.",
       "id": "0x0002",
       "name": "document-id",
-      "status": "provisional"
+      "status": "provisional",
+      "spec": "formats/trailer-document-id.md"
     },
     {
       "description": "Codec-specific parameters keyed by segment number (0-based, stream order). Attribute IDs and value formats are defined per data format in this registry.",
       "id": "0x0003",
       "name": "segment-attributes",
-      "status": "provisional"
+      "status": "provisional",
+      "spec": "formats/trailer-segment-attributes.md"
     },
     {
       "description": "Namespace item (reserved): carries a namespace identifier such as a reverse domain name at the head of the body, followed by a private item list. A home for application-specific trailer items shared between third parties without collisions.",
       "id": "0x0004",
       "name": "namespace",
-      "status": "reserved"
+      "status": "reserved",
+      "spec": "formats/trailer-namespace.md"
     }
   ],
   "updated": "2026-12-03",
-  "version": "0.1-draft"
+  "version": "0.1-draft",
+  "status_vocabulary": {
+    "provisional": "Assigned during draft phase; may still change before standardisation.",
+    "reserved": "ID held for a defined future purpose; no format defined yet.",
+    "candidate": "Under consideration; priority and verification order may be defined, format not yet fixed.",
+    "standard": "Fixed. Meaning must not change incompatibly; a new approach requires a new ID.",
+    "deprecated": "No longer used for new documents; the ID is kept on record and never reused."
+  }
 }
