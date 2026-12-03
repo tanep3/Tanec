@@ -29,8 +29,16 @@
 //! * Error JSON: {"ok":false,"version":...,"stage":"bands"|...,
 //!   "reason":"..."} — `stage`/`reason` come straight from
 //!   tanec-core's ReadError so the page log can show where it failed.
+//!
+//! `tanec_read_photo_opts(ptr, len, width, height, flags, s_hint,
+//! k_hint)` is the fast path for live camera frames: same result
+//! buffer, but the caller controls the search effort. `flags` bit 0
+//! skips the orientation search (frames arrive upright), `s_hint`
+//! (0 = none) is the expected total slot count (tried first, search
+//! narrowed to hint +/- 1), and `k_hint` (0 = none) is the expected
+//! sync-band spacing K (tried first).
 
-use tanec_core::{read_photo, GrayView};
+use tanec_core::{read_photo_with_options, GrayView, ReadOptions};
 
 const VERSION: &str = concat!("tanec-wasm ", env!("CARGO_PKG_VERSION"));
 
@@ -105,13 +113,7 @@ pub extern "C" fn tanec_version_len() -> usize {
     VERSION.len()
 }
 
-/// Decode one photo. `ptr`/`len` describe a grayscale buffer of
-/// `width * height` bytes. Returns a result buffer (see module docs).
-///
-/// # Safety
-/// `ptr` must point to `len` readable bytes.
-#[no_mangle]
-pub extern "C" fn tanec_read_photo(ptr: *const u8, len: usize, width: u32, height: u32) -> *mut u8 {
+fn run_read(ptr: *const u8, len: usize, width: u32, height: u32, options: &ReadOptions) -> *mut u8 {
     let expected = (width as usize).saturating_mul(height as usize);
     if len != expected {
         let json = format!(
@@ -126,7 +128,7 @@ pub extern "C" fn tanec_read_photo(ptr: *const u8, len: usize, width: u32, heigh
         height: height as usize,
         data,
     };
-    match read_photo(&view) {
+    match read_photo_with_options(&view, options) {
         Ok(r) => {
             let json = format!(
                 "{{\"ok\":true,\"version\":\"{}\",\"bands_found\":{},\"band_numbers_ok\":{},\"erasures\":{},\"slots\":{},\"k\":{},\"quarter_turns\":{},\"payload_len\":{}}}",
@@ -151,4 +153,46 @@ pub extern "C" fn tanec_read_photo(ptr: *const u8, len: usize, width: u32, heigh
             result_buffer(0, &json, &[])
         }
     }
+}
+
+/// Decode one photo with the full default search. `ptr`/`len`
+/// describe a grayscale buffer of `width * height` bytes. Returns a
+/// result buffer (see module docs).
+///
+/// # Safety
+/// `ptr` must point to `len` readable bytes.
+#[no_mangle]
+pub extern "C" fn tanec_read_photo(ptr: *const u8, len: usize, width: u32, height: u32) -> *mut u8 {
+    run_read(ptr, len, width, height, &ReadOptions::default())
+}
+
+/// Decode one photo with caller-controlled search effort — the fast
+/// path for live camera frames, which arrive upright at a known
+/// sheet size. Result buffer layout is identical to
+/// `tanec_read_photo`.
+///
+/// * `flags` bit 0: skip the orientation search (upright only).
+/// * `s_hint`: expected total slot count, 0 = no hint. Tried first;
+///   the slot search narrows to hint +/- 1.
+/// * `k_hint`: expected sync-band spacing K, 0 = no hint. Tried
+///   before the defaults (8, 4, 16).
+///
+/// # Safety
+/// Same as `tanec_read_photo`.
+#[no_mangle]
+pub extern "C" fn tanec_read_photo_opts(
+    ptr: *const u8,
+    len: usize,
+    width: u32,
+    height: u32,
+    flags: u32,
+    s_hint: u32,
+    k_hint: u32,
+) -> *mut u8 {
+    let options = ReadOptions {
+        skip_rotation: flags & 1 != 0,
+        slots_hint: (s_hint > 0).then_some(s_hint as usize),
+        k_hint: (k_hint > 0).then_some(k_hint as usize),
+    };
+    run_read(ptr, len, width, height, &options)
 }

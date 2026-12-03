@@ -765,7 +765,48 @@ fn rotate_gray(img: &GrayView<'_>, quarter_turns: usize) -> Img {
     }
 }
 
+/// Search-effort options for [`read_photo_with_options`].
+///
+/// The defaults reproduce [`read_photo`]'s full search: all four
+/// orientations, slot counts within +/-4 of the aspect estimate, and
+/// K tried in the order 8, 4, 16. The fast path (live camera frames,
+/// which arrive upright at a known sheet size) narrows all three.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadOptions {
+    /// Only try the upright orientation (quarter_turns = 0).
+    pub skip_rotation: bool,
+    /// Preferred total slot count: tried first, and the candidate
+    /// window narrows to hint +/- 1 (instead of estimate +/- 4).
+    pub slots_hint: Option<usize>,
+    /// Preferred sync-band spacing K: tried before the defaults.
+    pub k_hint: Option<usize>,
+}
+
+fn k_order(options: &ReadOptions) -> Vec<usize> {
+    let mut order: Vec<usize> = Vec::with_capacity(4);
+    if let Some(k) = options.k_hint {
+        if (1..=64).contains(&k) {
+            order.push(k);
+        }
+    }
+    for k in [8, 4, 16] {
+        if !order.contains(&k) {
+            order.push(k);
+        }
+    }
+    order
+}
+
+/// Decode one photo with the full default search.
 pub fn read_photo(img: &GrayView<'_>) -> Result<ReadReport, ReadError> {
+    read_photo_with_options(img, &ReadOptions::default())
+}
+
+/// Decode one photo, with caller control over the search effort.
+pub fn read_photo_with_options(
+    img: &GrayView<'_>,
+    options: &ReadOptions,
+) -> Result<ReadReport, ReadError> {
     if img.width == 0
         || img.height == 0
         || img.width.checked_mul(img.height) != Some(img.data.len())
@@ -781,7 +822,8 @@ pub fn read_photo(img: &GrayView<'_>) -> Result<ReadReport, ReadError> {
             failure = Some(error);
         }
     };
-    for quarter_turns in 0..4 {
+    let rotations: &[usize] = if options.skip_rotation { &[0] } else { &[0, 1, 2, 3] };
+    for &quarter_turns in rotations {
         let gray = rotate_gray(img, quarter_turns);
         let ink = img::adaptive_threshold_inv(&gray, 31, 10.0);
         let corners = match ink_quad(&gray, &ink) {
@@ -796,10 +838,14 @@ pub fn read_photo(img: &GrayView<'_>) -> Result<ReadReport, ReadError> {
             / (img::distance(tl, tr) + img::distance(bl, br));
         let height_cells = aspect * (COLS as f64 + 2.0 * FRAME_INSET) - 2.0 * FRAME_INSET;
         let estimate = (height_cells / SIDE as f64).round_ties_even() as i64;
-        let low = estimate.saturating_sub(4).max(8);
-        let high = estimate.saturating_add(4).min(160);
+        let (center, radius) = match options.slots_hint {
+            Some(hint) => (hint as i64, 1),
+            None => (estimate, 4),
+        };
+        let low = center.saturating_sub(radius).max(8);
+        let high = center.saturating_add(radius).min(160);
         let mut candidates: Vec<_> = (low..=high).collect();
-        candidates.sort_by_key(|&slot| slot.abs_diff(estimate));
+        candidates.sort_by_key(|&slot| slot.abs_diff(center));
         for total_slots in candidates.into_iter().map(|slot| slot as usize) {
             let rows = total_slots * SIDE;
             let (photo, width, height) = match deskew(&gray, &ink, &corners, rows) {
@@ -811,7 +857,7 @@ pub fn read_photo(img: &GrayView<'_>) -> Result<ReadReport, ReadError> {
             };
             let profile = ink_profile(&photo, PAD + width / 2..PAD + width * 7 / 8);
             let frame = Frame::new(frame_grid(&photo, width, height));
-            for k in [8, 4, 16] {
+            for k in k_order(options) {
                 let slots = sync_slots(k, total_slots);
                 let hints = sync_lattice(&profile, &targets(&slots, PAD), PITCH as f64, None)
                     .ok()

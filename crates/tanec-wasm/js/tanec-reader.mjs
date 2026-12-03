@@ -3,12 +3,17 @@
 // Uint8Array/ArrayBuffer, or a URL string (browser fetch).
 //
 //   const reader = await loadTanecReader(wasmBytes);
-//   reader.version();                       // "tanec-wasm 0.1.0"
+//   reader.version();                       // "tanec-wasm 0.2.0"
 //   const r = reader.readPhoto(gray, w, h); // gray: Uint8Array, w*h bytes
 //   // r.ok === true  -> r.payload (Uint8Array, the container bytes),
 //   //                   r.bands_found, r.band_numbers_ok, r.erasures,
 //   //                   r.slots, r.k, r.quarter_turns, r.payload_len
 //   // r.ok === false -> r.stage, r.reason (show these in the page log)
+//
+// Fast path for live camera frames (upright, known sheet size):
+//   const f = reader.readPhotoOpts(gray, w, h,
+//     { skipRotation: true, slotsHint: 44, kHint: 8 });
+//   // same result shape as readPhoto.
 
 export async function loadTanecReader(source) {
   let bytes = source;
@@ -28,15 +33,7 @@ export async function loadTanecReader(source) {
     return new TextDecoder().decode(u8().subarray(ptr, ptr + len));
   }
 
-  function readPhoto(gray, width, height) {
-    if (gray.length !== width * height) {
-      throw new Error(`gray length ${gray.length} != ${width}x${height}`);
-    }
-    const inPtr = ex.tanec_alloc(gray.length);
-    u8().set(gray, inPtr);
-    const resPtr = ex.tanec_read_photo(inPtr, gray.length, width, height);
-    ex.tanec_free(inPtr, gray.length);
-
+  function parseResult(resPtr) {
     // Result buffer: [u32 total][u8 status][u32 jsonLen][json][payload]
     const total = view().getUint32(resPtr, true);
     const status = u8()[resPtr + 4];
@@ -54,5 +51,31 @@ export async function loadTanecReader(source) {
     return { ...meta, payload };
   }
 
-  return { version, readPhoto };
+  function callReader(gray, width, height, invoke) {
+    if (gray.length !== width * height) {
+      throw new Error(`gray length ${gray.length} != ${width}x${height}`);
+    }
+    const inPtr = ex.tanec_alloc(gray.length);
+    u8().set(gray, inPtr);
+    const resPtr = invoke(inPtr, gray.length, width, height);
+    ex.tanec_free(inPtr, gray.length);
+    return parseResult(resPtr);
+  }
+
+  function readPhoto(gray, width, height) {
+    return callReader(gray, width, height, (ptr, len, w, h) =>
+      ex.tanec_read_photo(ptr, len, w, h)
+    );
+  }
+
+  function readPhotoOpts(gray, width, height, opts = {}) {
+    const flags = opts.skipRotation ? 1 : 0;
+    const sHint = opts.slotsHint ?? 0;
+    const kHint = opts.kHint ?? 0;
+    return callReader(gray, width, height, (ptr, len, w, h) =>
+      ex.tanec_read_photo_opts(ptr, len, w, h, flags, sHint, kHint)
+    );
+  }
+
+  return { version, readPhoto, readPhotoOpts };
 }
