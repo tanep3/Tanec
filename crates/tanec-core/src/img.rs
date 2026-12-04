@@ -272,6 +272,51 @@ pub fn adaptive_threshold_inv(gray: &Img, block: usize, c: f32) -> Img {
     mean
 }
 
+/// Inverse fixed threshold: pixels at or below `threshold` become
+/// 255, the rest 0 -- the mask convention of the contour detectors.
+pub fn threshold_inv(img: &Img, threshold: f32) -> Img {
+    Img::from_fn(img.w, img.h, |x, y| {
+        if img.at(x, y) <= threshold {
+            255.0
+        } else {
+            0.0
+        }
+    })
+}
+
+/// Otsu's binarization level: the gray value whose two classes
+/// (at-or-below vs above) have the largest between-class variance.
+pub fn otsu_threshold(img: &Img) -> f32 {
+    let mut hist = [0u64; 256];
+    for &value in &img.px {
+        hist[value.round().clamp(0.0, 255.0) as usize] += 1;
+    }
+    let total = img.px.len() as f64;
+    let sum: f64 = hist
+        .iter()
+        .enumerate()
+        .map(|(level, &count)| level as f64 * count as f64)
+        .sum();
+    let (mut weight0, mut sum0) = (0.0, 0.0);
+    let (mut best_variance, mut best_level) = (-1.0, 0usize);
+    for (level, &count) in hist.iter().enumerate() {
+        weight0 += count as f64;
+        sum0 += level as f64 * count as f64;
+        let weight1 = total - weight0;
+        if weight0 == 0.0 || weight1 == 0.0 {
+            continue;
+        }
+        let mean0 = sum0 / weight0;
+        let mean1 = (sum - sum0) / weight1;
+        let variance = weight0 * weight1 * (mean0 - mean1).powi(2);
+        if variance > best_variance {
+            best_variance = variance;
+            best_level = level;
+        }
+    }
+    best_level as f32
+}
+
 fn box_rows(img: &Img, k: usize) -> Img {
     let columns: Vec<_> = (0..img.w + k - 1)
         .map(|x| reflect101(x as isize - (k / 2) as isize, img.w))
@@ -461,24 +506,19 @@ fn trace_contour(mask: &[bool], w: usize, h: usize, start: (isize, isize)) -> Ve
     contour
 }
 
-pub fn largest_external_contour(mask: &Img) -> Option<Vec<Point>> {
+pub fn external_contours(mask: &Img) -> Vec<Vec<Point>> {
     let (w, h) = (mask.w, mask.h);
     let mask: Vec<_> = mask.px.iter().map(|&v| v != 0.0).collect();
     let mut visited = vec![false; mask.len()];
     let mut pending = Vec::new();
-    let mut largest = None;
-    let mut best_area = -1.0;
+    let mut contours = Vec::new();
     for start in 0..mask.len() {
         if !mask[start] || visited[start] {
             continue;
         }
         // The first pixel of an 8-connected component is on its outer boundary.
         let contour = trace_contour(&mask, w, h, ((start % w) as isize, (start / w) as isize));
-        let area = contour_area(&contour);
-        if area >= best_area {
-            best_area = area;
-            largest = Some(contour);
-        }
+        contours.push(contour);
         // Mark whole runs of the component so holes do not create contours.
         visited[start] = true;
         pending.push(start);
@@ -511,6 +551,19 @@ pub fn largest_external_contour(mask: &Img) -> Option<Vec<Point>> {
                     }
                 }
             }
+        }
+    }
+    contours
+}
+
+pub fn largest_external_contour(mask: &Img) -> Option<Vec<Point>> {
+    let mut largest = None;
+    let mut best_area = -1.0;
+    for contour in external_contours(mask) {
+        let area = contour_area(&contour);
+        if area >= best_area {
+            best_area = area;
+            largest = Some(contour);
         }
     }
     largest

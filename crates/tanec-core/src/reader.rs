@@ -540,9 +540,9 @@ fn invert_axis(index: &mut [f64], pixels: &[f64], cells: Range<usize>) -> Vec<f3
 /// and the sheet is unreadable. Readers therefore treat the
 /// anchor as a small candidate set {0, +1, -1} and let band
 /// validation and the payload CRC judge between them.
-fn column_centers(frame: &Img, anchor_delta: i32) -> Img {
+fn column_centers(frame: &Img, anchor_delta: i32, frame_inset: f64) -> Img {
     let pitch = PITCH as f64;
-    let inset = (FRAME_INSET + 0.36) * pitch;
+    let inset = (frame_inset + 0.36) * pitch;
     let start = (inset + 4.0 * pitch).round_ties_even() as usize;
     let stop = frame.w - start;
     let pixels: Vec<_> = (start..stop).map(|x| x as f64).collect();
@@ -571,12 +571,12 @@ fn column_centers(frame: &Img, anchor_delta: i32) -> Img {
     }
 }
 
-fn band_paths(strip: &Img, dips: &[f64]) -> Vec<Vec<f32>> {
+fn band_paths(strip: &Img, dips: &[f64], frame_inset: f64) -> Vec<Vec<f32>> {
     let patterns = [syncband::start_band()]
         .into_iter()
         .chain((0..dips.len()).map(syncband::sync_band))
         .chain([syncband::end_band()]);
-    let inset = (FRAME_INSET + 4.0) * PITCH as f64;
+    let inset = (frame_inset + 4.0) * PITCH as f64;
     let targets = [inset]
         .into_iter()
         .chain(dips.iter().copied())
@@ -682,9 +682,13 @@ fn row_centers(strip: &Img, y: &Img, slots: &[usize]) -> Img {
 }
 
 fn targets(slots: &[usize], pad: usize) -> Vec<f64> {
+    targets_with_inset(slots, pad, FRAME_INSET)
+}
+
+fn targets_with_inset(slots: &[usize], pad: usize, inset: f64) -> Vec<f64> {
     slots
         .iter()
-        .map(|slot| pad as f64 + ((slot * SIDE + 4) as f64 + FRAME_INSET) * PITCH as f64)
+        .map(|slot| pad as f64 + ((slot * SIDE + 4) as f64 + inset) * PITCH as f64)
         .collect()
 }
 
@@ -693,6 +697,12 @@ struct Frame {
     x: Img,
     strip: Img,
     profile: Vec<f64>,
+    /// The print-geometry inset the frame image was warped with:
+    /// how many cells lie between the frame's outer edge and the
+    /// first cell row/column. The stock pipeline's frames come from
+    /// the M02S-geometry deskew (FRAME_INSET); the frame-rectangle
+    /// path warps each candidate print geometry directly.
+    inset: f64,
 }
 
 impl Frame {
@@ -701,7 +711,17 @@ impl Frame {
     }
 
     fn with_anchor(frame: Img, anchor_delta: i32) -> Self {
-        let x = column_centers(&frame, anchor_delta);
+        Self::with_params(frame, anchor_delta, FRAME_INSET)
+    }
+
+    /// A frame warped straight from a photographed frame rectangle
+    /// under a candidate print-geometry inset.
+    fn with_inset(frame: Img, inset: f64) -> Self {
+        Self::with_params(frame, 0, inset)
+    }
+
+    fn with_params(frame: Img, anchor_delta: i32, inset: f64) -> Self {
+        let x = column_centers(&frame, anchor_delta, inset);
         let strip = Img::from_fn(COLS, frame.h, |col, row| {
             img::sample(&frame, x.at(col, row), row as f32)
         });
@@ -711,6 +731,7 @@ impl Frame {
             x,
             strip,
             profile,
+            inset,
         }
     }
 
@@ -718,13 +739,14 @@ impl Frame {
     /// `delta` cells (column centers, strip, and profile are
     /// re-derived from the image).
     fn reanchored(&self, delta: i32) -> Self {
-        Self::with_anchor(
+        Self::with_params(
             Img {
                 w: self.frame.w,
                 h: self.frame.h,
                 px: self.frame.px.clone(),
             },
             delta,
+            self.inset,
         )
     }
 }
@@ -735,8 +757,13 @@ fn sample_grid(
     slots: &[usize],
     hints: Option<&[f64]>,
 ) -> Result<Img, AlignmentError> {
-    let dips = sync_lattice(&frame.profile, &targets(slots, 0), PITCH as f64, hints)?;
-    let paths = band_paths(&frame.strip, &dips);
+    let dips = sync_lattice(
+        &frame.profile,
+        &targets_with_inset(slots, 0, frame.inset),
+        PITCH as f64,
+        hints,
+    )?;
+    let paths = band_paths(&frame.strip, &dips, frame.inset);
     if paths.windows(2).any(|pair| {
         pair[0]
             .iter()
@@ -1140,6 +1167,322 @@ fn camera_gate(work: &Img, options: &ReadOptions) -> Result<GateOutcome, ReadErr
     })
 }
 
+/// Frame-inset candidates for the frame-rectangle path, tried
+/// after the stock FRAME_INSET (the sweep of the Python reference
+/// fix, exp2/photo_read.py). The inset is fixed by the print
+/// geometry -- dots per cell, quiet zone and border width -- which
+/// a photograph does not declare; the optimum is sharp (a quarter
+/// cell off can cost hundreds of erasures), so a candidate counts
+/// only when its sync band numbers validate.
+const INSET_CANDIDATES: [f64; 8] = [2.75, 3.0, 2.5, 2.25, 3.25, 2.0, 3.5, 1.5];
+
+/// Contours of the sheet-sized dark regions of a detection copy,
+/// under several independent binarizations, as (area, contour)
+/// pairs. The printed frame is a solid black ring, so its contour
+/// survives thresholds under which the ink-density blob merges the
+/// sheet with textured or occupied backgrounds (on one Lily
+/// photograph the blob covered 93.6% of the image and the deskew
+/// warped the whole desk into sheet space).
+fn frame_contours(gray: &Img) -> Vec<(f64, Vec<Point>)> {
+    let blur = img::gaussian_blur(gray, 0.8, 0.8);
+    let mut masks = Vec::with_capacity(6);
+    for threshold in [90.0, 120.0, 150.0, 180.0] {
+        masks.push(img::morph_close(&img::threshold_inv(&blur, threshold), 5));
+    }
+    let otsu = img::otsu_threshold(&blur);
+    masks.push(img::morph_close(&img::threshold_inv(&blur, otsu), 5));
+    let ink = img::adaptive_threshold_inv(gray, 31, 10.0);
+    masks.push(img::morph_close(&ink, 3));
+    let min_area = 0.12 * gray.px.len() as f64;
+    let mut found = Vec::new();
+    for mask in &masks {
+        for contour in img::external_contours(mask) {
+            let area = img::contour_area(&contour);
+            if area >= min_area {
+                found.push((area, contour));
+            }
+        }
+    }
+    found
+}
+
+fn approx_quad(contour: &[Point]) -> Option<[Point; 4]> {
+    let perimeter = img::arc_length(contour);
+    for factor in [0.005, 0.01, 0.02, 0.03] {
+        let approx = img::approx_poly_dp(contour, factor * perimeter);
+        if approx.len() == 4 {
+            return Some(order_corners(&[
+                approx[0], approx[1], approx[2], approx[3],
+            ]));
+        }
+    }
+    None
+}
+
+fn quad_width_height(quad: &[Point; 4]) -> (f64, f64) {
+    let width = (img::distance(quad[1], quad[0]) + img::distance(quad[2], quad[3])) / 2.0;
+    let height = (img::distance(quad[3], quad[0]) + img::distance(quad[2], quad[1])) / 2.0;
+    (width, height)
+}
+
+/// Candidate corners of the printed frame rectangle for a sheet of
+/// `rows` cell rows: the contours whose 4-point approximation has
+/// the sheet's aspect ratio, largest first, deduplicated, at most
+/// three.
+fn frame_quads(contours: &[(f64, Vec<Point>)], rows: usize) -> Vec<[Point; 4]> {
+    let aspect = COLS as f64 / rows as f64;
+    let mut found: Vec<(f64, [Point; 4])> = Vec::new();
+    for (area, contour) in contours {
+        let perimeter = img::arc_length(contour);
+        for factor in [0.005, 0.01, 0.02, 0.03] {
+            let approx = img::approx_poly_dp(contour, factor * perimeter);
+            if approx.len() == 4 {
+                let quad = order_corners(&[approx[0], approx[1], approx[2], approx[3]]);
+                let (width, height) = quad_width_height(&quad);
+                if height > 0.0 && width / height > 0.78 * aspect && width / height < 1.28 * aspect
+                {
+                    found.push((*area, quad));
+                }
+                break;
+            }
+        }
+    }
+    let mut clusters = cluster_quads(found);
+    clusters.truncate(3);
+    clusters.into_iter().map(|(_, quad)| quad).collect()
+}
+
+/// Group quad measurements of the same physical rectangle (the
+/// independent binarizations agree to within a few pixels) and
+/// replace each group by its component-wise median quad, with the
+/// group's largest area. A single mask's polygon approximation can
+/// snap one corner several pixels off -- one Lily photograph's
+/// top-left corner came out 4.6 px high in the largest-area quad,
+/// which alone cost hundreds of erasures -- while the median over
+/// the masks is stable.
+fn cluster_quads(found: Vec<(f64, [Point; 4])>) -> Vec<(f64, [Point; 4])> {
+    let mut sorted = found;
+    sorted.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut clusters: Vec<Vec<(f64, [Point; 4])>> = Vec::new();
+    for (area, quad) in sorted {
+        let near = |kept: &[Point; 4]| {
+            quad.iter()
+                .zip(kept.iter())
+                .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+                .fold(0.0, f64::max)
+                <= 25.0
+        };
+        match clusters.iter_mut().find(|group| near(&group[0].1)) {
+            Some(group) => group.push((area, quad)),
+            None => clusters.push(vec![(area, quad)]),
+        }
+    }
+    clusters
+        .into_iter()
+        .map(|group| {
+            let area = group.iter().map(|(area, _)| *area).fold(0.0, f64::max);
+            let mut quad = [[0.0; 2]; 4];
+            for corner in 0..4 {
+                for axis in 0..2 {
+                    let mut values: Vec<f64> =
+                        group.iter().map(|(_, quad)| quad[corner][axis]).collect();
+                    values.sort_by(f64::total_cmp);
+                    let mid = values.len() / 2;
+                    quad[corner][axis] = if values.len() % 2 == 1 {
+                        values[mid]
+                    } else {
+                        (values[mid - 1] + values[mid]) / 2.0
+                    };
+                }
+            }
+            (area, quad)
+        })
+        .collect()
+}
+
+/// Estimate the total slot count from a frame quad's aspect ratio
+/// under the stock print geometry: the frame spans COLS + 2i cells
+/// across and rows + 2i cells down, so the quad's height/width
+/// ratio pins the row count once the width is known.
+fn frame_slot_estimate(quad: &[Point; 4]) -> Option<usize> {
+    let (width, height) = quad_width_height(quad);
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let rows = (COLS as f64 + 2.0 * FRAME_INSET) * (height / width) - 2.0 * FRAME_INSET;
+    let slots = (rows / SIDE as f64).round_ties_even() as i64;
+    (8..=160).contains(&slots).then_some(slots as usize)
+}
+
+/// Warp a frame quad straight to the canonical frame image for a
+/// sheet of `rows` cell rows printed with the given frame inset
+/// (the Lily diagnosis' oracle geometry), then normalize.
+fn warp_frame(gray: &Img, quad: &[Point; 4], rows: usize, inset: f64) -> Option<Img> {
+    let pitch = PITCH as f64;
+    let width = ((COLS as f64 + 2.0 * inset) * pitch).round_ties_even() as usize;
+    let height = ((rows as f64 + 2.0 * inset) * pitch).round_ties_even() as usize;
+    let (w, h) = (width as f64, height as f64);
+    let target = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
+    let transform = img::perspective_transform(quad, &target)?;
+    Some(normalize(&img::warp_perspective(
+        gray,
+        transform,
+        width + 1,
+        height + 1,
+    )))
+}
+
+/// The frame-rectangle path: warp candidate frame quads straight
+/// to the canonical frame and sample them under a sweep of
+/// print-geometry insets, validating the sync band numbers of every
+/// candidate. Returns the decoded report on success and None on
+/// failure (failures are recorded through `record` like the stock
+/// pipeline's). The stock deskew pipeline remains the fallback;
+/// mirroring the Python reference fix, a decode on either path is
+/// returned at once, so it always wins over the other path's
+/// failure, and when neither decodes the recorded failure is the
+/// furthest stage either path reached.
+/// Sampling attempts the frame path may spend per photograph,
+/// shared across rotations. A hopeless photograph (no readable
+/// sheet, or geometry no inset fits) would otherwise sweep every
+/// slot estimate, K and inset for minutes; the readable sheets
+/// found so far decode within a dozen attempts. The stock pipeline
+/// still runs unchanged when the budget runs out.
+const FRAME_PATH_ATTEMPT_BUDGET: usize = 40;
+
+fn frame_path(
+    work: &Img,
+    detect: &Img,
+    quarter_turns: usize,
+    options: &ReadOptions,
+    record: &mut dyn FnMut(AlignmentError),
+    attempts: &std::cell::Cell<usize>,
+) -> Option<ReadReport> {
+    let contours = frame_contours(detect);
+    if contours.is_empty() {
+        return None;
+    }
+    // Sweep centers: the caller's hint, or one estimate per quad
+    // cluster. The largest cluster by area is often the photograph's
+    // own border (the dark region touches all four edges of some
+    // binarizations), whose implied slot count is meaningless, so
+    // border-touching quads are swept last.
+    let centers: Vec<i64> = match options.slots_hint {
+        Some(hint) => vec![hint as i64],
+        None => {
+            let measured: Vec<(f64, [Point; 4])> = contours
+                .iter()
+                .filter_map(|(area, contour)| {
+                    approx_quad(contour).map(|quad| (*area, quad))
+                })
+                .collect();
+            let mut inner: Vec<i64> = Vec::new();
+            let mut border: Vec<i64> = Vec::new();
+            for (_, quad) in cluster_quads(measured) {
+                let touches_border = quad.iter().all(|point| {
+                    point[0] <= 4.0
+                        || point[1] <= 4.0
+                        || point[0] >= detect.w as f64 - 5.0
+                        || point[1] >= detect.h as f64 - 5.0
+                });
+                if let Some(slots) = frame_slot_estimate(&quad) {
+                    let slots = slots as i64;
+                    let list = if touches_border { &mut border } else { &mut inner };
+                    if !list.contains(&slots) {
+                        list.push(slots);
+                    }
+                }
+            }
+            inner.extend(border);
+            let estimates = inner;
+            if estimates.is_empty() {
+                return None;
+            }
+            estimates
+        }
+    };
+    let mut candidates: Vec<i64> = Vec::new();
+    for center in centers {
+        for slot in [center, center - 1, center + 1] {
+            if (8..=160).contains(&slot) && !candidates.contains(&slot) {
+                candidates.push(slot);
+            }
+        }
+    }
+    let (fx, fy) = (
+        work.w as f64 / detect.w as f64,
+        work.h as f64 / detect.h as f64,
+    );
+    for total_slots in candidates.into_iter().map(|slot| slot as usize) {
+        let rows = total_slots * SIDE;
+        let quads = frame_quads(&contours, rows);
+        if quads.is_empty() {
+            continue;
+        }
+        for k in k_order(options) {
+            let slots = sync_slots(k, total_slots);
+            if slots.is_empty() {
+                continue;
+            }
+            for quad in &quads {
+                let quad = scale_corners(quad, fx, fy);
+                for inset in [FRAME_INSET].into_iter().chain(INSET_CANDIDATES) {
+                    if attempts.get() >= FRAME_PATH_ATTEMPT_BUDGET {
+                        return None;
+                    }
+                    attempts.set(attempts.get() + 1);
+                    let Some(frame_img) = warp_frame(work, &quad, rows, inset) else {
+                        continue;
+                    };
+                    let frame = Frame::with_inset(frame_img, inset);
+                    let hints = sync_lattice(
+                        &frame.profile,
+                        &targets_with_inset(&slots, 0, inset),
+                        PITCH as f64,
+                        None,
+                    )
+                    .ok();
+                    let scores = match sample_grid(&frame, rows, &slots, hints.as_deref()) {
+                        Ok(scores) => scores,
+                        Err(error) => {
+                            record(error);
+                            continue;
+                        }
+                    };
+                    if !assess_bands(&scores, &slots) {
+                        record((Stage::Bands, "invalid_band_numbers"));
+                        continue;
+                    }
+                    let (ranks, erasures, alternates) =
+                        read_data_with_alternates(&data_scores(scores, &slots));
+                    match decode_payload_with_alternates(
+                        &ranks,
+                        BLOCK_COLS,
+                        &erasures,
+                        &alternates,
+                    ) {
+                        Ok(payload) => {
+                            return Some(ReadReport {
+                                payload,
+                                bands_found: slots.len(),
+                                band_numbers_ok: true,
+                                erasures: erasures.len(),
+                                total_slots,
+                                k,
+                                quarter_turns,
+                                frames_used: 1,
+                                frames_skipped: 0,
+                            });
+                        }
+                        Err(error) => record((Stage::Decode, error.reason)),
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Decode one photo with the full default search.
 pub fn read_photo(img: &GrayView<'_>) -> Result<ReadReport, ReadError> {
     read_photo_with_options(img, &ReadOptions::default())
@@ -1179,6 +1522,7 @@ pub fn read_photo_with_options(
         gate = Some(camera_gate(&work0, options)?);
         gated_work = Some(work0);
     }
+    let frame_attempts = std::cell::Cell::new(0);
     for &quarter_turns in rotations {
         // v0.3 entry stage: rotate and cap in one pass, then detect
         // the sheet quad on a downscaled copy. The deskew works at
@@ -1193,6 +1537,26 @@ pub fn read_photo_with_options(
             capped_rotated(img, quarter_turns, ENTRY_CAP)
         };
         let detect = downscale_to(&work, DETECT_LONG_EDGE);
+        // Frame-rectangle path (v0.3.4): warp the printed frame
+        // ring directly and sweep the print-geometry inset, for the
+        // prints whose geometry the stock deskew cannot see (its
+        // ink blob merges textured backgrounds into the sheet, and
+        // its frame inset is the M02S print's). A decode here ends
+        // the search; failure falls through to the stock pipeline
+        // unchanged. The gated camera fast path keeps its existing
+        // behavior and attempt budget.
+        if !options.camera_gate {
+            if let Some(report) = frame_path(
+                &work,
+                &detect,
+                quarter_turns,
+                options,
+                &mut record_failure,
+                &frame_attempts,
+            ) {
+                return Ok(report);
+            }
+        }
         let ink = img::adaptive_threshold_inv(&detect, 31, 10.0);
         let corners_detect = match ink_quad(&detect, &ink) {
             Ok(corners) => corners,
@@ -1977,6 +2341,9 @@ pub fn read_photo_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+
 
     #[test]
     fn layout_table() {
