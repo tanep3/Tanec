@@ -171,7 +171,10 @@ pub extern "C" fn tanec_read_photo(ptr: *const u8, len: usize, width: u32, heigh
 /// sheet size. Result buffer layout is identical to
 /// `tanec_read_photo`.
 ///
-/// * `flags` bit 0: skip the orientation search (upright only).
+/// * `flags` bit 0: skip the orientation search (upright only) and
+///   run the camera gate first: frames with no sheet quad or no
+///   lockable sync lattice are rejected at stage "gate" before the
+///   expensive stages run.
 /// * `s_hint`: expected total slot count, 0 = no hint. Tried first;
 ///   the slot search narrows to hint +/- 1.
 /// * `k_hint`: expected sync-band spacing K, 0 = no hint. Tried
@@ -193,6 +196,7 @@ pub extern "C" fn tanec_read_photo_opts(
         skip_rotation: flags & 1 != 0,
         slots_hint: (s_hint > 0).then_some(s_hint as usize),
         k_hint: (k_hint > 0).then_some(k_hint as usize),
+        camera_gate: flags & 1 != 0,
     };
     run_read(ptr, len, width, height, &options)
 }

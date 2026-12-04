@@ -26,7 +26,9 @@ Node and the browser:
 - `tanec_read_photo(ptr, len, width, height) -> result ptr`
 - `tanec_read_photo_opts(ptr, len, width, height, flags, s_hint, k_hint) -> result ptr`
   — fast path for live camera frames: `flags` bit 0 skips the
-  orientation search, `s_hint` (0 = none) is the expected total slot
+  orientation search and runs the camera gate first (frames with no
+  sheet quad or no lockable sync lattice are rejected at stage
+  "gate"), `s_hint` (0 = none) is the expected total slot
   count (search narrowed to hint +/- 1), `k_hint` (0 = none) is the
   expected K (tried first). Same result buffer as `tanec_read_photo`.
 - `tanec_version_ptr() / tanec_version_len()`

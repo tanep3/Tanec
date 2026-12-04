@@ -20,6 +20,20 @@ pub const PITCH: usize = 5;
 pub const PAD: usize = 100;
 const STEPS: [isize; 5] = [-2, -1, 0, 1, 2];
 
+/// v0.3 pipeline caps. The entry stage rotates and caps the long edge
+/// at 1920 px in one pass; sheet detection (binarize + ink quad) runs
+/// on a further downscale (long edge 1440 px); only the deskew and
+/// sampling stages work at the capped resolution.
+pub const ENTRY_CAP: usize = 1920;
+pub const DETECT_LONG_EDGE: usize = 1440;
+/// Camera gate: the pre-flight check runs on a copy with this long
+/// edge, at GATE_PITCH strip pitch.
+pub const GATE_LONG_EDGE: usize = 1024;
+const GATE_PITCH: f64 = 3.0;
+const GATE_PAD: usize = 60;
+/// Total sampling attempts allowed on the gated fast path.
+const FAST_ATTEMPT_BUDGET: usize = 8;
+
 #[derive(Debug, Clone, Copy)]
 pub struct GrayView<'a> {
     pub width: usize,
@@ -151,8 +165,15 @@ fn ink_quad(gray: &Img, ink: &Img) -> Result<[Point; 4], AlignmentError> {
 }
 
 fn normalize(gray: &Img) -> Img {
-    let low = img::gaussian_blur(&img::erode(gray, 9), 9.0, 9.0);
-    let high = img::gaussian_blur(&img::dilate(gray, 9), 9.0, 9.0);
+    // The illumination fields are smooth by construction (a morphology
+    // opening/closing followed by a sigma-9 blur), so estimate them at
+    // half resolution and upsample: materially the same fields for a
+    // fraction of the blur cost, which dominated the deskew stage.
+    let half = img::resize_linear(gray, (gray.w / 2).max(1), (gray.h / 2).max(1));
+    let low = img::gaussian_blur(&img::erode(&half, 5), 4.5, 4.5);
+    let high = img::gaussian_blur(&img::dilate(&half, 5), 4.5, 4.5);
+    let low = img::resize_linear(&low, gray.w, gray.h);
+    let high = img::resize_linear(&high, gray.w, gray.h);
     let px = gray
         .px
         .iter()
@@ -172,8 +193,9 @@ fn normalize(gray: &Img) -> Img {
 
 fn deskew(
     gray: &Img,
-    ink: &Img,
     corners: &[Point; 4],
+    ink: &Img,
+    ink_corners: &[Point; 4],
     rows: usize,
 ) -> Result<(Img, usize, usize), AlignmentError> {
     let pitch = PITCH as f64;
@@ -184,19 +206,28 @@ fn deskew(
     let target = [[pad, pad], [right, pad], [right, bottom], [pad, bottom]];
     let transform = img::perspective_transform(corners, &target)
         .ok_or((Stage::Deskew, "invalid_ink_blob_corners"))?;
-    let mut ink = img::warp_perspective(ink, transform, w, h);
+    // Residual-rotation search on a half-size warp of the thresholded
+    // ink (which itself may come from the downscaled detection copy):
+    // the sharpness peak sits at the same angle, and the search warps
+    // were a large share of the deskew cost at full size. Only the
+    // winning angle is carried into the full-size rotation below.
+    let half_target = target.map(|point| [point[0] / 2.0, point[1] / 2.0]);
+    let ink_transform = img::perspective_transform(ink_corners, &half_target)
+        .ok_or((Stage::Deskew, "invalid_ink_blob_corners"))?;
+    let mut ink = img::warp_perspective(ink, ink_transform, w / 2, h / 2);
     // The reference warps the thresholded mask and grayscale input as u8.
     for value in &mut ink.px {
         *value = value.round();
     }
-    let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
-    let (left, right) = (PAD + width / 4, PAD + 3 * width / 4);
-    let mut best = (f64::NEG_INFINITY, [0.0; 6]);
+    let (cx, cy) = (w as f64 / 4.0, h as f64 / 4.0);
+    let (left, right) = ((PAD + width / 4) / 2, (PAD + 3 * width / 4) / 2);
+    let (top, search_height) = (PAD / 2, height / 2);
+    let mut best = (f64::NEG_INFINITY, 0.0);
     for step in 0..17 {
         let angle = -1.2 + step as f64 * 0.15;
         let matrix = img::rotation_matrix_2d(cx, cy, angle);
-        let rotated = img::warp_affine(&ink, matrix, left..right, PAD..PAD + height);
-        let profile: Vec<_> = (0..height)
+        let rotated = img::warp_affine(&ink, matrix, left..right, top..top + search_height);
+        let profile: Vec<_> = (0..search_height)
             .map(|y| {
                 rotated.row(y).iter().filter(|&&v| v >= 120.5).count() as f64
                     / (right - left) as f64
@@ -211,12 +242,13 @@ fn deskew(
             .windows(2)
             .map(|pair| (pair[1] - pair[0]).powi(2))
             .sum::<f64>()
-            / (height - 3) as f64;
+            / (search_height - 3) as f64;
         if sharpness > best.0 {
-            best = (sharpness, matrix);
+            best = (sharpness, angle);
         }
     }
-    let [a, b, c, d, e, f] = best.1;
+    let [a, b, c, d, e, f] =
+        img::rotation_matrix_2d(w as f64 / 2.0, h as f64 / 2.0, best.1);
     let rotate = [a, b, c, d, e, f, 0.0, 0.0, 1.0];
     let mut photo = img::warp_perspective(gray, img::multiply_3x3(rotate, transform), w, h);
     for value in &mut photo.px {
@@ -753,16 +785,112 @@ fn data_scores(mut scores: Img, slots: &[usize]) -> Img {
     scores
 }
 
-fn rotate_gray(img: &GrayView<'_>, quarter_turns: usize) -> Img {
+fn sample_u8(img: &GrayView<'_>, x: f64, y: f64) -> f32 {
+    let (w, h) = (img.width as isize, img.height as isize);
+    let x0 = x.floor() as isize;
+    let y0 = y.floor() as isize;
+    let fx = (x - x0 as f64) as f32;
+    let fy = (y - y0 as f64) as f32;
+    let at = |x: isize, y: isize| {
+        f32::from(img.data[y.clamp(0, h - 1) as usize * img.width + x.clamp(0, w - 1) as usize])
+    };
+    let (a, b, c, d) = (
+        at(x0, y0),
+        at(x0 + 1, y0),
+        at(x0, y0 + 1),
+        at(x0 + 1, y0 + 1),
+    );
+    a * ((1.0 - fx) * (1.0 - fy)) + b * (fx * (1.0 - fy)) + c * ((1.0 - fx) * fy) + d * (fx * fy)
+}
+
+/// Rotate by quarter turns and cap the long edge in a single sampling
+/// pass over the caller's bytes: the v0.3 entry stage, after which the
+/// pipeline never touches the full-resolution source again.
+fn capped_rotated(img: &GrayView<'_>, quarter_turns: usize, cap: usize) -> Img {
     let (w, h) = (img.width, img.height);
-    let pixel = |x, y| f32::from(img.data[y * w + x]);
-    match quarter_turns {
-        0 => Img::from_fn(w, h, pixel),
-        1 => Img::from_fn(h, w, |x, y| pixel(y, h - 1 - x)),
-        2 => Img::from_fn(w, h, |x, y| pixel(w - 1 - x, h - 1 - y)),
-        3 => Img::from_fn(h, w, |x, y| pixel(w - 1 - y, x)),
-        _ => unreachable!(),
+    let (rw, rh) = if quarter_turns % 2 == 0 {
+        (w, h)
+    } else {
+        (h, w)
+    };
+    let scale = if rw.max(rh) > cap {
+        cap as f64 / rw.max(rh) as f64
+    } else {
+        1.0
+    };
+    let out_w = ((rw as f64 * scale).round() as usize).max(1);
+    let out_h = ((rh as f64 * scale).round() as usize).max(1);
+    Img::from_fn(out_w, out_h, |x, y| {
+        let rx = (x as f64 + 0.5) / scale - 0.5;
+        let ry = (y as f64 + 0.5) / scale - 0.5;
+        let (sx, sy) = match quarter_turns {
+            0 => (rx, ry),
+            1 => (ry, (h - 1) as f64 - rx),
+            2 => ((w - 1) as f64 - rx, (h - 1) as f64 - ry),
+            3 => ((w - 1) as f64 - ry, rx),
+            _ => unreachable!(),
+        };
+        sample_u8(img, sx, sy)
+    })
+}
+
+/// Downscale so the long edge is at most `long_edge` (a clone when the
+/// image is already small enough). Aspect is preserved.
+fn downscale_to(img: &Img, long_edge: usize) -> Img {
+    let longest = img.w.max(img.h);
+    if longest <= long_edge {
+        return Img {
+            w: img.w,
+            h: img.h,
+            px: img.px.clone(),
+        };
     }
+    let scale = long_edge as f64 / longest as f64;
+    let w = ((img.w as f64 * scale).round() as usize).max(1);
+    let h = ((img.h as f64 * scale).round() as usize).max(1);
+    img::resize_linear(img, w, h)
+}
+
+fn scale_corners(corners: &[Point; 4], fx: f64, fy: f64) -> [Point; 4] {
+    corners.map(|point| [point[0] * fx, point[1] * fy])
+}
+
+/// Position-only simulation of the product-code peeling decoder: an
+/// erasure pattern is within correction capacity iff repeatedly
+/// removing erasures that are alone in their row or column clears the
+/// whole set. Mirrors `codec::decode_payload`'s peel step without
+/// touching block values, so it can veto hopeless candidates cheaply.
+fn erasures_peelable(erasures: &HashSet<usize>, block_rows: usize, block_cols: usize) -> bool {
+    if erasures.len() <= 1 {
+        return true;
+    }
+    let mut row_count = vec![0usize; block_rows];
+    let mut col_count = vec![0usize; block_cols];
+    for &pos in erasures {
+        row_count[pos / block_cols] += 1;
+        col_count[pos % block_cols] += 1;
+    }
+    let mut remaining: HashSet<usize> = erasures.clone();
+    let mut stack: Vec<usize> = remaining
+        .iter()
+        .copied()
+        .filter(|&pos| row_count[pos / block_cols] == 1 || col_count[pos % block_cols] == 1)
+        .collect();
+    while let Some(pos) = stack.pop() {
+        if !remaining.remove(&pos) {
+            continue;
+        }
+        let (row, col) = (pos / block_cols, pos % block_cols);
+        row_count[row] -= 1;
+        col_count[col] -= 1;
+        for &other in remaining.iter() {
+            let (orow, ocol) = (other / block_cols, other % block_cols);
+            if (orow == row || ocol == col) && (row_count[orow] == 1 || col_count[ocol] == 1) {
+                stack.push(other);
+            }
+        }
+    }
+    remaining.is_empty()
 }
 
 /// Search-effort options for [`read_photo_with_options`].
@@ -780,6 +908,11 @@ pub struct ReadOptions {
     pub slots_hint: Option<usize>,
     /// Preferred sync-band spacing K: tried before the defaults.
     pub k_hint: Option<usize>,
+    /// Run the cheap camera gate first (the fast path): reject frames
+    /// with no detectable sheet quad or no lockable sync-band lattice
+    /// before paying for deskew and sampling. The gate's confirmed
+    /// geometry leads the main search.
+    pub camera_gate: bool,
 }
 
 fn k_order(options: &ReadOptions) -> Vec<usize> {
@@ -797,6 +930,204 @@ fn k_order(options: &ReadOptions) -> Vec<usize> {
     order
 }
 
+/// What the camera gate confirmed about a frame, reused as leading
+/// candidates by the main search.
+struct GateOutcome {
+    total_slots: usize,
+    k: usize,
+}
+
+enum GateAttempt {
+    Pass(GateOutcome),
+    NoLattice,
+}
+
+/// Area-average downscale: every output pixel is the coverage-
+/// weighted mean of the source box it maps to. Unlike the
+/// point-sampled bilinear resampling used elsewhere this is a true
+/// decimation filter — point-sampling a fine cell grid folds it
+/// into low-frequency moire, while the gate's lattice search works
+/// on the thresholded result either way, so the copy stays faithful
+/// for the quad detection too.
+fn downscale_area(img: &Img, w: usize, h: usize) -> Img {
+    if img.w <= w && img.h <= h {
+        return Img {
+            w: img.w,
+            h: img.h,
+            px: img.px.clone(),
+        };
+    }
+    let sx = img.w as f64 / w as f64;
+    let sy = img.h as f64 / h as f64;
+    let mut horiz = vec![0.0f32; img.h * w];
+    for y in 0..img.h {
+        for ox in 0..w {
+            let x0 = ox as f64 * sx;
+            let x1 = x0 + sx;
+            let (mut sum, mut weight) = (0.0f64, 0.0f64);
+            let mut xi = x0.floor() as usize;
+            while (xi as f64) < x1 {
+                let cover = ((xi as f64 + 1.0).min(x1) - (xi as f64).max(x0)).max(0.0);
+                if cover > 0.0 {
+                    sum += img.at(xi.min(img.w - 1), y) as f64 * cover;
+                    weight += cover;
+                }
+                xi += 1;
+            }
+            horiz[y * w + ox] = (sum / weight.max(1e-9)) as f32;
+        }
+    }
+    let tmp = Img {
+        w,
+        h: img.h,
+        px: horiz,
+    };
+    let mut out = vec![0.0f32; w * h];
+    for oy in 0..h {
+        let y0 = oy as f64 * sy;
+        let y1 = y0 + sy;
+        for x in 0..w {
+            let (mut sum, mut weight) = (0.0f64, 0.0f64);
+            let mut yi = y0.floor() as usize;
+            while (yi as f64) < y1 {
+                let cover = ((yi as f64 + 1.0).min(y1) - (yi as f64).max(y0)).max(0.0);
+                if cover > 0.0 {
+                    sum += tmp.at(x, yi.min(tmp.h - 1)) as f64 * cover;
+                    weight += cover;
+                }
+                yi += 1;
+            }
+            out[oy * w + x] = (sum / weight.max(1e-9)) as f32;
+        }
+    }
+    Img { w, h, px: out }
+}
+
+/// ReadOptions.camera_gate's admission test. The gate answers one
+/// question cheaply — does this frame contain a Tanec sheet whose
+/// sync lattice locks? — on a small anti-aliased copy: sheet quad,
+/// a coarse deskew of the thresholded ink, and the sync-lattice
+/// search over the caller's slot/K candidates. A frame without a
+/// lockable lattice (no sheet, wrong subject, hopeless blur) is
+/// rejected here with stage "gate", before any of the expensive
+/// contour, deskew, or sampling stages run; that early discard is
+/// the camera path's normal mode of operation. A frame that passes
+/// is decoded by the main pipeline, whose early abort bounds the
+/// cost of one that turns out too damaged to correct.
+fn camera_gate(work: &Img, options: &ReadOptions) -> Result<GateOutcome, ReadError> {
+    let gate_err = |reason: &str| ReadError {
+        stage: "gate".into(),
+        reason: reason.into(),
+    };
+    let scale = (GATE_LONG_EDGE as f64 / work.w.max(work.h) as f64).min(1.0);
+    let gw = ((work.w as f64 * scale).round_ties_even() as usize).max(1);
+    let gh = ((work.h as f64 * scale).round_ties_even() as usize).max(1);
+    let small = downscale_area(work, gw, gh);
+    let ink = img::adaptive_threshold_inv(&small, 31, 10.0);
+    let corners = ink_quad(&small, &ink).map_err(|(_, reason)| gate_err(reason))?;
+    let [tl, tr, br, bl] = corners;
+    let aspect = (img::distance(tl, bl) + img::distance(tr, br))
+        / (img::distance(tl, tr) + img::distance(bl, br));
+    let height_cells = aspect * (COLS as f64 + 2.0 * FRAME_INSET) - 2.0 * FRAME_INSET;
+    let estimate = (height_cells / SIDE as f64).round_ties_even() as i64;
+    let center = options
+        .slots_hint
+        .map(|hint| hint as i64)
+        .unwrap_or(estimate);
+    for total_slots in [center, center + 1, center - 1]
+        .into_iter()
+        .filter(|&slot| (8..=160).contains(&slot))
+        .map(|slot| slot as usize)
+    {
+        match gate_attempt(&ink, &corners, total_slots, options) {
+            GateAttempt::Pass(outcome) => return Ok(outcome),
+            GateAttempt::NoLattice => continue,
+        }
+    }
+    Err(gate_err("sync_dip_not_found"))
+}
+
+fn gate_attempt(
+    ink: &Img,
+    corners: &[Point; 4],
+    total_slots: usize,
+    options: &ReadOptions,
+) -> GateAttempt {
+    let rows = total_slots * SIDE;
+    let pitch = GATE_PITCH;
+    let width = ((COLS as f64 + 2.0 * FRAME_INSET) * pitch).round_ties_even() as usize;
+    let height = ((rows as f64 + 2.0 * FRAME_INSET) * pitch).round_ties_even() as usize;
+    let (w, h) = (width + 2 * GATE_PAD, height + 2 * GATE_PAD);
+    let (pad, right, bottom) = (
+        GATE_PAD as f64,
+        (GATE_PAD + width) as f64,
+        (GATE_PAD + height) as f64,
+    );
+    let target = [[pad, pad], [right, pad], [right, bottom], [pad, bottom]];
+    let Some(transform) = img::perspective_transform(corners, &target) else {
+        return GateAttempt::NoLattice;
+    };
+    let mut strip_ink = img::warp_perspective(ink, transform, w, h);
+    for value in &mut strip_ink.px {
+        *value = value.round();
+    }
+    // Residual-rotation search on the ink strip, scored by the
+    // sharpness of its row profile (the same statistic the main
+    // deskew uses; the lattice only needs the bands levelled, so
+    // this coarse pass is enough).
+    let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+    let (left, right) = (GATE_PAD + width / 4, GATE_PAD + 3 * width / 4);
+    let mut best = (f64::NEG_INFINITY, [0.0; 6]);
+    for step in 0..17 {
+        let angle = -1.2 + step as f64 * 0.15;
+        let matrix = img::rotation_matrix_2d(cx, cy, angle);
+        let rotated = img::warp_affine(
+            &strip_ink,
+            matrix,
+            left..right,
+            GATE_PAD..GATE_PAD + height,
+        );
+        let profile: Vec<_> = (0..height)
+            .map(|y| {
+                rotated.row(y).iter().filter(|&&v| v >= 120.5).count() as f64
+                    / (right - left) as f64
+            })
+            .collect();
+        let d1: Vec<_> = profile.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        let d2: Vec<_> = d1.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        let sharpness = d2
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).powi(2))
+            .sum::<f64>()
+            / (height - 3) as f64;
+        if sharpness > best.0 {
+            best = (sharpness, matrix);
+        }
+    }
+    let rotated = img::warp_affine(&strip_ink, best.1, 0..w, 0..h);
+    let col0 = GATE_PAD + width / 2;
+    let col1 = GATE_PAD + width * 7 / 8;
+    let profile: Vec<_> = (0..h)
+        .map(|y| {
+            rotated.row(y)[col0..col1]
+                .iter()
+                .filter(|&&v| v >= 120.5)
+                .count() as f64
+                / (col1 - col0) as f64
+        })
+        .collect();
+    for k in k_order(options) {
+        let slots = sync_slots(k, total_slots);
+        let targets: Vec<f64> = slots
+            .iter()
+            .map(|&slot| GATE_PAD as f64 + ((slot * SIDE + 4) as f64 + FRAME_INSET) * pitch)
+            .collect();
+        if sync_lattice(&profile, &targets, pitch, None).is_ok() {
+            return GateAttempt::Pass(GateOutcome { total_slots, k });
+        }
+    }
+    GateAttempt::NoLattice
+}
 /// Decode one photo with the full default search.
 pub fn read_photo(img: &GrayView<'_>) -> Result<ReadReport, ReadError> {
     read_photo_with_options(img, &ReadOptions::default())
@@ -823,16 +1154,46 @@ pub fn read_photo_with_options(
         }
     };
     let rotations: &[usize] = if options.skip_rotation { &[0] } else { &[0, 1, 2, 3] };
+    let mut sample_attempts = 0usize;
+    // Camera gate (fast path): run before everything else on the
+    // upright capped frame. A rejection returns immediately with
+    // stage "gate" — no contour detection, deskew, or sampling is
+    // paid for a frame that cannot succeed. On a pass, the gate's
+    // confirmed geometry leads the main search below.
+    let mut gate: Option<GateOutcome> = None;
+    let mut gated_work: Option<Img> = None;
+    if options.camera_gate {
+        let work0 = capped_rotated(img, 0, ENTRY_CAP);
+        gate = Some(camera_gate(&work0, options)?);
+        gated_work = Some(work0);
+    }
     for &quarter_turns in rotations {
-        let gray = rotate_gray(img, quarter_turns);
-        let ink = img::adaptive_threshold_inv(&gray, 31, 10.0);
-        let corners = match ink_quad(&gray, &ink) {
+        // v0.3 entry stage: rotate and cap in one pass, then detect
+        // the sheet quad on a downscaled copy. The deskew works at
+        // the capped resolution with the mapped-back quad; detection
+        // never runs at full resolution.
+        let work = if quarter_turns == 0 {
+            match gated_work.take() {
+                Some(work0) => work0,
+                None => capped_rotated(img, quarter_turns, ENTRY_CAP),
+            }
+        } else {
+            capped_rotated(img, quarter_turns, ENTRY_CAP)
+        };
+        let detect = downscale_to(&work, DETECT_LONG_EDGE);
+        let ink = img::adaptive_threshold_inv(&detect, 31, 10.0);
+        let corners_detect = match ink_quad(&detect, &ink) {
             Ok(corners) => corners,
             Err(error) => {
                 record_failure(error);
                 continue;
             }
         };
+        let corners = scale_corners(
+            &corners_detect,
+            work.w as f64 / detect.w as f64,
+            work.h as f64 / detect.h as f64,
+        );
         let [tl, tr, br, bl] = corners;
         let aspect = (img::distance(tl, bl) + img::distance(tr, br))
             / (img::distance(tl, tr) + img::distance(bl, br));
@@ -846,18 +1207,35 @@ pub fn read_photo_with_options(
         let high = center.saturating_add(radius).min(160);
         let mut candidates: Vec<_> = (low..=high).collect();
         candidates.sort_by_key(|&slot| slot.abs_diff(center));
-        for total_slots in candidates.into_iter().map(|slot| slot as usize) {
+        if let Some(outcome) = &gate {
+            let lead = outcome.total_slots as i64;
+            candidates.retain(|&slot| slot != lead);
+            candidates.insert(0, lead);
+        }
+        let mut k_order = k_order(options);
+        if let Some(outcome) = &gate {
+            k_order.retain(|&k| k != outcome.k);
+            k_order.insert(0, outcome.k);
+        }
+        'candidates: for total_slots in candidates.into_iter().map(|slot| slot as usize) {
             let rows = total_slots * SIDE;
-            let (photo, width, height) = match deskew(&gray, &ink, &corners, rows) {
-                Ok(photo) => photo,
-                Err(error) => {
-                    record_failure(error);
-                    continue;
-                }
-            };
+            let (photo, width, height) =
+                match deskew(&work, &corners, &ink, &corners_detect, rows) {
+                    Ok(photo) => photo,
+                    Err(error) => {
+                        record_failure(error);
+                        continue;
+                    }
+                };
             let profile = ink_profile(&photo, PAD + width / 2..PAD + width * 7 / 8);
             let frame = Frame::new(frame_grid(&photo, width, height));
-            for k in k_order(options) {
+            for k in k_order.iter().copied() {
+                if options.camera_gate {
+                    sample_attempts += 1;
+                    if sample_attempts > FAST_ATTEMPT_BUDGET {
+                        break 'candidates;
+                    }
+                }
                 let slots = sync_slots(k, total_slots);
                 let hints = sync_lattice(&profile, &targets(&slots, PAD), PITCH as f64, None)
                     .ok()
@@ -878,6 +1256,21 @@ pub fn read_photo_with_options(
                     continue;
                 }
                 let (ranks, erasures) = read_data(&data_scores(scores, &slots));
+                // Early abort: with valid band numbers the geometry is
+                // right, so an erasure pattern beyond the product
+                // code's peeling capacity cannot be rescued by any
+                // other candidate — the frame is simply too damaged,
+                // and grinding through the remaining rotations, slot
+                // counts, and K values only burns time.
+                if !slots.is_empty()
+                    && erasures.len() >= 2
+                    && !erasures_peelable(&erasures, ranks.len() / BLOCK_COLS, BLOCK_COLS)
+                {
+                    return Err(ReadError {
+                        stage: Stage::Decode.name().into(),
+                        reason: "erasures_remain".into(),
+                    });
+                }
                 match decode_payload(&ranks, BLOCK_COLS, &erasures) {
                     Ok(payload) => {
                         return Ok(ReadReport {
@@ -890,7 +1283,15 @@ pub fn read_photo_with_options(
                             quarter_turns,
                         });
                     }
-                    Err(error) => record_failure((Stage::Decode, error.reason)),
+                    Err(error) => {
+                        if error.reason == "erasures_remain" && !slots.is_empty() {
+                            return Err(ReadError {
+                                stage: Stage::Decode.name().into(),
+                                reason: "erasures_remain".into(),
+                            });
+                        }
+                        record_failure((Stage::Decode, error.reason));
+                    }
                 }
             }
         }
