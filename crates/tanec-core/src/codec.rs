@@ -1,4 +1,7 @@
-use std::{collections::HashSet, fmt};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+};
 
 pub const BLOCK_BITS: usize = 60;
 pub const BLOCK_LIMIT: u64 = 1 << BLOCK_BITS;
@@ -247,6 +250,273 @@ fn peel(
     Ok(())
 }
 
+/// Outcome of the position-only linear analysis of an erasure
+/// pattern: whether the product-code equations determine every
+/// erased block uniquely, and — when they do not — which erased
+/// positions remain free (one degree of freedom each). A pattern
+/// with free positions can still be recovered when per-block
+/// alternate candidates pin the free ones (see
+/// [`decode_payload_with_alternates`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErasureAnalysis {
+    pub unique: bool,
+    pub free_positions: Vec<usize>,
+}
+
+/// Cap on the free variables the candidate search (stage 3 of
+/// [`decode_payload_with_alternates`]) will assign.
+pub const MAX_FREE_VARIABLES: usize = 20;
+const MAX_DFS_LEAVES: usize = 8192;
+const MAX_DFS_CANDIDATES: usize = 512;
+
+/// The product-code equations as a linear system over the erased
+/// positions: one equation per grid row and column, requiring the
+/// XOR of the whole line to vanish. Each equation holds a
+/// coefficient bitset over the erased-variable indices and the XOR
+/// of the line's known values — the right-hand side the erased
+/// values in that line must reproduce.
+struct System {
+    vars: Vec<usize>,
+    rows: Vec<(Vec<u64>, u64)>,
+}
+
+fn build_system(known: &[u64], erasures: &HashSet<usize>, lines: &[Vec<usize>]) -> System {
+    let mut vars: Vec<usize> = erasures.iter().copied().collect();
+    vars.sort_unstable();
+    let index: HashMap<usize, usize> =
+        vars.iter().enumerate().map(|(i, &pos)| (pos, i)).collect();
+    let words = vars.len().div_ceil(64);
+    let rows = lines
+        .iter()
+        .map(|line| {
+            let mut coeffs = vec![0u64; words];
+            let mut rhs = 0u64;
+            for &pos in line {
+                match index.get(&pos) {
+                    Some(&var) => coeffs[var / 64] |= 1u64 << (var % 64),
+                    None => rhs ^= known[pos],
+                }
+            }
+            (coeffs, rhs)
+        })
+        .collect();
+    System { vars, rows }
+}
+
+/// Gauss-Jordan elimination over GF(2). Returns the pivot row of
+/// each variable (`None` for free variables) and whether the
+/// system is consistent (no all-zero-coefficient row with a
+/// nonzero right-hand side).
+fn eliminate(system: &mut System) -> (Vec<Option<usize>>, bool) {
+    let n = system.vars.len();
+    let m = system.rows.len();
+    let mut pivot_of: Vec<Option<usize>> = vec![None; n];
+    let mut rank = 0usize;
+    for col in 0..n {
+        let Some(pivot) = (rank..m)
+            .find(|&row| (system.rows[row].0[col / 64] >> (col % 64)) & 1 == 1)
+        else {
+            continue;
+        };
+        system.rows.swap(rank, pivot);
+        let pivot_row = system.rows[rank].clone();
+        for row in 0..m {
+            if row != rank && (system.rows[row].0[col / 64] >> (col % 64)) & 1 == 1 {
+                let (coeffs, rhs) = &mut system.rows[row];
+                for (cell, &p) in coeffs.iter_mut().zip(&pivot_row.0) {
+                    *cell ^= p;
+                }
+                *rhs ^= pivot_row.1;
+            }
+        }
+        pivot_of[col] = Some(rank);
+        rank += 1;
+        if rank == m {
+            break;
+        }
+    }
+    let consistent = system
+        .rows
+        .iter()
+        .all(|(coeffs, rhs)| *rhs == 0 || coeffs.iter().any(|&word| word != 0));
+    (pivot_of, consistent)
+}
+
+/// Analyse an erasure pattern's solvability from positions alone
+/// (no block values): the pattern is uniquely solvable iff the
+/// erased blocks' row/column incidence has full column rank.
+pub fn analyze_erasures(
+    erasures: &HashSet<usize>,
+    block_rows: usize,
+    block_cols: usize,
+) -> ErasureAnalysis {
+    let rows: Vec<Vec<usize>> = (0..block_rows)
+        .map(|row| (0..block_cols).map(|col| row * block_cols + col).collect())
+        .collect();
+    let cols: Vec<Vec<usize>> = (0..block_cols)
+        .map(|col| (0..block_rows).map(|row| row * block_cols + col).collect())
+        .collect();
+    let lines: Vec<Vec<usize>> = rows.into_iter().chain(cols).collect();
+    let zeros = vec![0u64; block_rows * block_cols];
+    let mut system = build_system(&zeros, erasures, &lines);
+    let (pivot_of, _) = eliminate(&mut system);
+    let free_positions: Vec<usize> = system
+        .vars
+        .iter()
+        .zip(&pivot_of)
+        .filter(|(_, pivot)| pivot.is_none())
+        .map(|(&pos, _)| pos)
+        .collect();
+    ErasureAnalysis {
+        unique: free_positions.is_empty(),
+        free_positions,
+    }
+}
+
+/// A solved linear system: every variable's value expressed as a
+/// base value XOR a subset of the free variables' values.
+struct LinearSolution {
+    vars: Vec<usize>,
+    base: Vec<u64>,
+    deps: Vec<Vec<usize>>,
+    free: Vec<usize>,
+}
+
+fn solve_system(
+    known: &[u64],
+    erasures: &HashSet<usize>,
+    lines: &[Vec<usize>],
+) -> Option<LinearSolution> {
+    let mut system = build_system(known, erasures, lines);
+    let (pivot_of, consistent) = eliminate(&mut system);
+    if !consistent {
+        return None;
+    }
+    let n = system.vars.len();
+    let free: Vec<usize> = (0..n).filter(|&var| pivot_of[var].is_none()).collect();
+    let free_index: HashMap<usize, usize> =
+        free.iter().enumerate().map(|(i, &var)| (var, i)).collect();
+    let mut base = vec![0u64; n];
+    let mut deps = vec![Vec::new(); n];
+    for var in 0..n {
+        if let Some(row) = pivot_of[var] {
+            let (coeffs, rhs) = &system.rows[row];
+            base[var] = *rhs;
+            for &f in &free {
+                if (coeffs[f / 64] >> (f % 64)) & 1 == 1 {
+                    deps[var].push(free_index[&f]);
+                }
+            }
+        }
+    }
+    Some(LinearSolution {
+        vars: system.vars,
+        base,
+        deps,
+        free,
+    })
+}
+
+/// Stages 2 and 3 of the extended decode, entered when peeling
+/// stalls: Gaussian elimination over the stalled system (stage 2 —
+/// a unique solution is applied directly), and, when free
+/// variables remain but every one of them has alternate candidates,
+/// a small-budget search over assignments of those candidates
+/// (stage 3). Returns completed grids to be verified by the
+/// caller's syndrome/CRC checks; empty when the system is
+/// inconsistent, has too many free variables, or a free variable
+/// has no candidate.
+fn linear_candidates(
+    grid: &[u64],
+    erasures: &HashSet<usize>,
+    lines: &[Vec<usize>],
+    alternates: &HashMap<usize, Vec<u64>>,
+) -> Vec<Vec<u64>> {
+    let Some(solution) = solve_system(grid, erasures, lines) else {
+        return Vec::new();
+    };
+    let n = solution.vars.len();
+    let free_set: HashSet<usize> = solution.free.iter().copied().collect();
+    let assemble = |assignment: &[u64]| -> Vec<u64> {
+        let mut values = vec![0u64; n];
+        for (i, &var) in solution.free.iter().enumerate() {
+            values[var] = assignment[i];
+        }
+        for var in 0..n {
+            if free_set.contains(&var) {
+                continue;
+            }
+            let mut value = solution.base[var];
+            for &f in &solution.deps[var] {
+                value ^= assignment[f];
+            }
+            values[var] = value;
+        }
+        let mut out = grid.to_vec();
+        for (var, &pos) in solution.vars.iter().enumerate() {
+            out[pos] = values[var];
+        }
+        out
+    };
+    if solution.free.is_empty() {
+        return vec![assemble(&[])];
+    }
+    if solution.free.len() > MAX_FREE_VARIABLES {
+        return Vec::new();
+    }
+    let mut choices: Vec<Vec<u64>> = Vec::with_capacity(solution.free.len());
+    for &var in &solution.free {
+        let pos = solution.vars[var];
+        let Some(options) = alternates.get(&pos) else {
+            return Vec::new();
+        };
+        let mut deduped: Vec<u64> = Vec::new();
+        for &value in options {
+            if value < BLOCK_LIMIT && !deduped.contains(&value) {
+                deduped.push(value);
+            }
+        }
+        if deduped.is_empty() {
+            return Vec::new();
+        }
+        choices.push(deduped);
+    }
+    // Mixed-radix enumeration of the candidate combinations, in
+    // the caller's plausibility order, bounded in leaves and in
+    // collected grids. The caller's syndrome/CRC stage decides.
+    let mut candidates = Vec::new();
+    let mut digits = vec![0usize; choices.len()];
+    let mut leaves = 0usize;
+    'enumerate: loop {
+        leaves += 1;
+        if leaves > MAX_DFS_LEAVES {
+            break;
+        }
+        let assignment: Vec<u64> = digits
+            .iter()
+            .zip(&choices)
+            .map(|(&digit, options)| options[digit])
+            .collect();
+        candidates.push(assemble(&assignment));
+        if candidates.len() >= MAX_DFS_CANDIDATES {
+            break;
+        }
+        let mut at = digits.len();
+        loop {
+            if at == 0 {
+                break 'enumerate;
+            }
+            at -= 1;
+            digits[at] += 1;
+            if digits[at] < choices[at].len() {
+                break;
+            }
+            digits[at] = 0;
+        }
+    }
+    candidates
+}
+
 fn correct_single_error(grid: &mut [u64], rows: &[Vec<usize>], cols: &[Vec<usize>]) -> bool {
     let syndromes = |lines: &[Vec<usize>]| -> Vec<_> {
         lines
@@ -303,6 +573,24 @@ pub fn decode_payload(
     block_cols: usize,
     erasures: &HashSet<usize>,
 ) -> Result<Vec<u8>, DecodeError> {
+    decode_payload_with_alternates(blocks, block_cols, erasures, &HashMap::new())
+}
+
+/// [`decode_payload`], extended with per-block alternate candidates
+/// for erased positions. When peeling stalls, the decoder falls
+/// back to Gaussian elimination over the remaining system; if
+/// free variables remain and every one of them has at least one
+/// alternate candidate, a bounded search assigns candidates to
+/// the free positions. Every completed grid still has to pass the
+/// syndrome checks and the frame CRC, and two distinct passing
+/// payloads are reported as ambiguous — alternates can only ever
+/// propose, never validate.
+pub fn decode_payload_with_alternates(
+    blocks: &[Option<u64>],
+    block_cols: usize,
+    erasures: &HashSet<usize>,
+    alternates: &HashMap<usize, Vec<u64>>,
+) -> Result<Vec<u8>, DecodeError> {
     if block_cols < 2
         || blocks.len() / block_cols < 2
         || blocks.len() % block_cols != 0
@@ -310,7 +598,7 @@ pub fn decode_payload(
     {
         return Err(INVALID);
     }
-    let mut grid: Vec<_> = blocks
+    let grid: Vec<_> = blocks
         .iter()
         .enumerate()
         .map(|(pos, &block)| {
@@ -341,8 +629,17 @@ pub fn decode_payload(
             .collect()
     } else {
         let lines: Vec<_> = rows.iter().chain(&cols).cloned().collect();
-        peel(&mut grid, erasures.clone(), &lines)?;
-        vec![grid]
+        let mut peeled = grid.clone();
+        match peel(&mut peeled, erasures.clone(), &lines) {
+            Ok(()) => vec![peeled],
+            Err(error) => {
+                let found = linear_candidates(&grid, erasures, &lines, alternates);
+                if found.is_empty() {
+                    return Err(error);
+                }
+                found
+            }
+        }
     };
 
     let mut passing = None;

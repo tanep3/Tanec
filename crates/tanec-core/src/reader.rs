@@ -7,7 +7,7 @@ use std::{
 
 use crate::{
     cells::{pattern_to_rank, SIDE},
-    codec::{decode_payload, BLACK_COUNT},
+    codec::{analyze_erasures, decode_payload_with_alternates, BLACK_COUNT, MAX_FREE_VARIABLES},
     img::{self, Img, Point},
     interleave,
     syncband::{self, COLS},
@@ -530,7 +530,17 @@ fn invert_axis(index: &mut [f64], pixels: &[f64], cells: Range<usize>) -> Vec<f3
         .collect()
 }
 
-fn column_centers(frame: &Img) -> Img {
+/// Column sampling centers for one frame image. `anchor_delta`
+/// shifts the integer anchor — the whole-cell shift that aligns
+/// the measured left-edge phase onto the cell grid — by that many
+/// cells from its nominal rounding. The nominal anchor rests on a
+/// single phase measurement and sits on a rounding cliff: the
+/// exp4 wave_x measurements showed a 1 px input shift flipping it
+/// by a full cell, after which every sampled column is off by one
+/// and the sheet is unreadable. Readers therefore treat the
+/// anchor as a small candidate set {0, +1, -1} and let band
+/// validation and the payload CRC judge between them.
+fn column_centers(frame: &Img, anchor_delta: i32) -> Img {
     let pitch = PITCH as f64;
     let inset = (FRAME_INSET + 0.36) * pitch;
     let start = (inset + 4.0 * pitch).round_ties_even() as usize;
@@ -540,7 +550,8 @@ fn column_centers(frame: &Img) -> Img {
     let mut px = Vec::with_capacity(COLS * frame.h);
     for y in 0..frame.h {
         let row = phase.row(y);
-        let shift = PITCH as f32 * ((row[0] - inset as f32) / PITCH as f32).round_ties_even();
+        let shift = PITCH as f32 * ((row[0] - inset as f32) / PITCH as f32).round_ties_even()
+            + anchor_delta as f32 * PITCH as f32;
         let mut index: Vec<_> = pixels
             .iter()
             .zip(row)
@@ -686,7 +697,11 @@ struct Frame {
 
 impl Frame {
     fn new(frame: Img) -> Self {
-        let x = column_centers(&frame);
+        Self::with_anchor(frame, 0)
+    }
+
+    fn with_anchor(frame: Img, anchor_delta: i32) -> Self {
+        let x = column_centers(&frame, anchor_delta);
         let strip = Img::from_fn(COLS, frame.h, |col, row| {
             img::sample(&frame, x.at(col, row), row as f32)
         });
@@ -697,6 +712,20 @@ impl Frame {
             strip,
             profile,
         }
+    }
+
+    /// The same frame image with the column anchor shifted by
+    /// `delta` cells (column centers, strip, and profile are
+    /// re-derived from the image).
+    fn reanchored(&self, delta: i32) -> Self {
+        Self::with_anchor(
+            Img {
+                w: self.frame.w,
+                h: self.frame.h,
+                px: self.frame.px.clone(),
+            },
+            delta,
+        )
     }
 }
 
@@ -736,33 +765,74 @@ fn sample_grid(
     }))
 }
 
-fn read_data(scores: &Img) -> (Vec<Option<u64>>, HashSet<usize>) {
+/// Read the data blocks of a sampled score grid: each block's
+/// rank (or erasure, when its margin is below MIN_MARGIN or its
+/// top pattern is outside the alphabet), the erasure set, and
+/// each erased block's alternate candidate ranks (keyed by
+/// logical position) for the decoder's stage-3 search: the
+/// block's own top pattern when it is in the alphabet, plus the
+/// patterns one, two, and three boundary swaps away (exchanging
+/// the lightest included cells for the darkest excluded ones),
+/// most plausible first.
+fn read_data_with_alternates(
+    scores: &Img,
+) -> (Vec<Option<u64>>, HashSet<usize>, HashMap<usize, Vec<u64>>) {
     let block_rows = scores.h / SIDE;
-    let physical: Vec<_> = (0..block_rows * BLOCK_COLS)
+    let physical: Vec<(Option<u64>, Vec<u64>)> = (0..block_rows * BLOCK_COLS)
         .map(|pos| {
             let (top, left) = (pos / BLOCK_COLS * SIDE, pos % BLOCK_COLS * SIDE);
             let mut ordered: [(usize, f32); SIDE * SIDE] =
                 std::array::from_fn(|i| (i, scores.at(left + i % SIDE, top + i / SIDE)));
             ordered.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
             let margin = (ordered[BLACK_COUNT].1 - ordered[BLACK_COUNT - 1].1) / 255.0;
-            if margin < MIN_MARGIN {
-                return None;
+            let rank_of = |cells: &[usize]| -> Option<u64> {
+                let mut pattern = [[false; SIDE]; SIDE];
+                for &i in cells {
+                    pattern[i / SIDE][i % SIDE] = true;
+                }
+                pattern_to_rank(&pattern).ok()
+            };
+            let top_cells: Vec<usize> = ordered[..BLACK_COUNT].iter().map(|&(i, _)| i).collect();
+            let top_rank = rank_of(&top_cells);
+            if margin >= MIN_MARGIN {
+                return (top_rank, Vec::new());
             }
-            let mut pattern = [[false; SIDE]; SIDE];
-            for &(i, _) in &ordered[..BLACK_COUNT] {
-                pattern[i / SIDE][i % SIDE] = true;
+            let mut alternates: Vec<u64> = Vec::new();
+            if let Some(rank) = top_rank {
+                alternates.push(rank);
             }
-            pattern_to_rank(&pattern).ok()
+            for depth in 0..3 {
+                let mut cells = top_cells.clone();
+                let leaving = ordered[BLACK_COUNT - 1 - depth].0;
+                let entering = ordered[BLACK_COUNT + depth].0;
+                if let Some(slot) = cells.iter().position(|&cell| cell == leaving) {
+                    cells[slot] = entering;
+                    if let Some(rank) = rank_of(&cells) {
+                        if !alternates.contains(&rank) {
+                            alternates.push(rank);
+                        }
+                    }
+                }
+            }
+            (None, alternates)
         })
         .collect();
     let physical_order = interleave::permutation(block_rows, BLOCK_COLS);
     let erasures = physical_order
         .iter()
         .zip(&physical)
-        .filter_map(|(&index, rank)| rank.is_none().then_some(index))
+        .filter_map(|(&index, (rank, _))| rank.is_none().then_some(index))
         .collect();
-    let logical = interleave::permute(&physical, &interleave::inverse_permutation(&physical_order));
-    (logical, erasures)
+    let ranks: Vec<Option<u64>> = physical.iter().map(|(rank, _)| *rank).collect();
+    let logical = interleave::permute(&ranks, &interleave::inverse_permutation(&physical_order));
+    let alternates: HashMap<usize, Vec<u64>> = physical_order
+        .iter()
+        .zip(&physical)
+        .filter_map(|(&index, (_, options))| {
+            (!options.is_empty()).then(|| (index, options.clone()))
+        })
+        .collect();
+    (logical, erasures, alternates)
 }
 
 fn assess_bands(scores: &Img, slots: &[usize]) -> bool {
@@ -865,37 +935,28 @@ fn scale_corners(corners: &[Point; 4], fx: f64, fy: f64) -> [Point; 4] {
 /// removing erasures that are alone in their row or column clears the
 /// whole set. Mirrors `codec::decode_payload`'s peel step without
 /// touching block values, so it can veto hopeless candidates cheaply.
-fn erasures_peelable(erasures: &HashSet<usize>, block_rows: usize, block_cols: usize) -> bool {
+/// Early-abort check for a sampled candidate: whether the erasure
+/// pattern could still decode. This used to simulate peeling,
+/// which vetoed patterns the decoder's linear stages solve
+/// exactly; it is now the exact position analysis, extended for
+/// the candidate search: when free variables remain, each of them
+/// must have at least one alternate candidate and their count
+/// must fit the search budget.
+fn erasures_rescuable(
+    erasures: &HashSet<usize>,
+    block_rows: usize,
+    alternates: &HashMap<usize, Vec<u64>>,
+) -> bool {
     if erasures.len() <= 1 {
         return true;
     }
-    let mut row_count = vec![0usize; block_rows];
-    let mut col_count = vec![0usize; block_cols];
-    for &pos in erasures {
-        row_count[pos / block_cols] += 1;
-        col_count[pos % block_cols] += 1;
-    }
-    let mut remaining: HashSet<usize> = erasures.clone();
-    let mut stack: Vec<usize> = remaining
-        .iter()
-        .copied()
-        .filter(|&pos| row_count[pos / block_cols] == 1 || col_count[pos % block_cols] == 1)
-        .collect();
-    while let Some(pos) = stack.pop() {
-        if !remaining.remove(&pos) {
-            continue;
-        }
-        let (row, col) = (pos / block_cols, pos % block_cols);
-        row_count[row] -= 1;
-        col_count[col] -= 1;
-        for &other in remaining.iter() {
-            let (orow, ocol) = (other / block_cols, other % block_cols);
-            if (orow == row || ocol == col) && (row_count[orow] == 1 || col_count[ocol] == 1) {
-                stack.push(other);
-            }
-        }
-    }
-    remaining.is_empty()
+    let analysis = analyze_erasures(erasures, block_rows, BLOCK_COLS);
+    analysis.unique
+        || (analysis.free_positions.len() <= MAX_FREE_VARIABLES
+            && analysis
+                .free_positions
+                .iter()
+                .all(|pos| alternates.get(pos).is_some_and(|options| !options.is_empty())))
 }
 
 /// Search-effort options for [`read_photo_with_options`].
@@ -919,6 +980,12 @@ pub struct ReadOptions {
     /// geometry leads the main search. The gate never looks for the
     /// sync lattice -- see camera_gate's docs for why.
     pub camera_gate: bool,
+    /// Batch accumulation mode: `false` (the default) weights each
+    /// frame's cells by the square of the frame's margin in that
+    /// block and lets a clearly dominant frame own its blocks
+    /// outright; `true` keeps the plain averaging of v0.3.2 for
+    /// A/B comparison.
+    pub batch_plain_average: bool,
 }
 
 fn k_order(options: &ReadOptions) -> Vec<usize> {
@@ -1173,8 +1240,24 @@ pub fn read_photo_with_options(
                     }
                 };
             let profile = ink_profile(&photo, PAD + width / 2..PAD + width * 7 / 8);
-            let frame = Frame::new(frame_grid(&photo, width, height));
-            for k in k_order.iter().copied() {
+            let base_frame = Frame::new(frame_grid(&photo, width, height));
+            // Anchor candidates: the nominal column anchor (delta
+            // 0) is tried first; when sampling under it fails, the
+            // +/-1-cell anchors get their turn before the candidate
+            // is abandoned. A flipped anchor mimics heavy damage --
+            // band numbers can validate while erasures explode --
+            // so the erasures_remain abort inside is only final
+            // once every anchor has produced it.
+            let mut anchor_aborted = false;
+            let mut reanchored: Option<Frame> = None;
+            'anchor: for anchor_delta in [0, 1, -1] {
+            let frame: &Frame = if anchor_delta == 0 {
+                &base_frame
+            } else {
+                reanchored.insert(base_frame.reanchored(anchor_delta))
+            };
+            let mut sampled = false;
+            'k: for k in k_order.iter().copied() {
                 if options.camera_gate {
                     sample_attempts += 1;
                     if sample_attempts > FAST_ATTEMPT_BUDGET {
@@ -1189,18 +1272,27 @@ pub fn read_photo_with_options(
                             .map(|dip| dip - PAD as f64)
                             .collect::<Vec<_>>()
                     });
-                let scores = match sample_grid(&frame, rows, &slots, hints.as_deref()) {
+                let scores = match sample_grid(frame, rows, &slots, hints.as_deref()) {
                     Ok(scores) => scores,
                     Err(error) => {
+                        // The anchor shapes the strip the band
+                        // paths are tracked on, so a band-path
+                        // failure still counts as sampled for the
+                        // anchor retry; a missing lattice does not.
+                        if error.1 == "invalid_band_paths" {
+                            sampled = true;
+                        }
                         record_failure(error);
                         continue;
                     }
                 };
+                sampled = true;
                 if !assess_bands(&scores, &slots) {
                     record_failure((Stage::Bands, "invalid_band_numbers"));
                     continue;
                 }
-                let (ranks, erasures) = read_data(&data_scores(scores, &slots));
+                let (ranks, erasures, alternates) =
+                    read_data_with_alternates(&data_scores(scores, &slots));
                 // Early abort: with valid band numbers the geometry is
                 // right, so an erasure pattern beyond the product
                 // code's peeling capacity cannot be rescued by any
@@ -1209,14 +1301,12 @@ pub fn read_photo_with_options(
                 // counts, and K values only burns time.
                 if !slots.is_empty()
                     && erasures.len() >= 2
-                    && !erasures_peelable(&erasures, ranks.len() / BLOCK_COLS, BLOCK_COLS)
+                    && !erasures_rescuable(&erasures, ranks.len() / BLOCK_COLS, &alternates)
                 {
-                    return Err(ReadError {
-                        stage: Stage::Decode.name().into(),
-                        reason: "erasures_remain".into(),
-                    });
+                    anchor_aborted = true;
+                    break 'k;
                 }
-                match decode_payload(&ranks, BLOCK_COLS, &erasures) {
+                match decode_payload_with_alternates(&ranks, BLOCK_COLS, &erasures, &alternates) {
                     Ok(payload) => {
                         return Ok(ReadReport {
                             payload,
@@ -1232,14 +1322,22 @@ pub fn read_photo_with_options(
                     }
                     Err(error) => {
                         if error.reason == "erasures_remain" && !slots.is_empty() {
-                            return Err(ReadError {
-                                stage: Stage::Decode.name().into(),
-                                reason: "erasures_remain".into(),
-                            });
+                            anchor_aborted = true;
+                            break 'k;
                         }
                         record_failure((Stage::Decode, error.reason));
                     }
                 }
+            }
+            if !sampled && !anchor_aborted {
+                break 'anchor;
+            }
+            }
+            if anchor_aborted {
+                return Err(ReadError {
+                    stage: Stage::Decode.name().into(),
+                    reason: "erasures_remain".into(),
+                });
             }
         }
     }
@@ -1300,6 +1398,19 @@ pub fn read_photo_with_options(
 // the same scores a single-frame read would.
 // ---------------------------------------------------------------------
 
+// Weighted accumulation (v0.3.3): the plain average treats a
+// blurred frame's cells as the equals of a sharp frame's, so a
+// region blurred in some frames drags the combined margins down
+// with it. The default mode therefore weights each frame's cells
+// by the square of that frame's margin in the block (its local
+// separation), and lets a frame whose block margin clears
+// MIN_MARGIN and dominates the mean of the frames accumulated
+// before it by 3x or more own that block outright -- its cells
+// are substituted verbatim into the combined grid. The
+// `batch_plain_average` option keeps the plain average for A/B
+// comparison. With exactly one frame, every mode reduces to that
+// frame's grid, so a one-frame batch matches a single read.
+
 /// The trial key locked by the first score-producing frame of a
 /// batch.
 #[derive(Clone, Copy)]
@@ -1307,6 +1418,7 @@ struct BatchLock {
     quarter_turns: usize,
     total_slots: usize,
     k: usize,
+    anchor: i32,
 }
 
 fn note_failure(slot: &mut Option<AlignmentError>, error: AlignmentError) {
@@ -1381,6 +1493,11 @@ pub struct BatchReader {
     options: ReadOptions,
     lock: Option<BatchLock>,
     sum: Option<Img>,
+    weighted_sum: Option<Img>,
+    weight_sum: Option<Img>,
+    margin_sum: Vec<f32>,
+    best: Option<Img>,
+    best_margin: Vec<f32>,
     used: usize,
     seen: usize,
     first_error: Option<ReadError>,
@@ -1392,6 +1509,11 @@ impl BatchReader {
             options: *options,
             lock: None,
             sum: None,
+            weighted_sum: None,
+            weight_sum: None,
+            margin_sum: Vec::new(),
+            best: None,
+            best_margin: Vec::new(),
             used: 0,
             seen: 0,
             first_error: None,
@@ -1439,26 +1561,173 @@ impl BatchReader {
                 return Err(error);
             }
         };
+        if let Some(sum) = &self.sum {
+            if (sum.w, sum.h) != (scores.w, scores.h) {
+                // Cannot happen under a locked key (grid size is a
+                // pure function of the slot count); guard anyway
+                // rather than corrupt the accumulation. The frame
+                // counts as skipped.
+                return Err(ReadError {
+                    stage: "sample".into(),
+                    reason: "strip_size_mismatch".into(),
+                });
+            }
+        }
+        self.accumulate(scores);
+        self.used += 1;
+        Ok(())
+    }
+
+
+    /// Fold one frame's score grid into the batch accumulators:
+    /// the plain sum (kept for the plain-average mode, and as the
+    /// fallback wherever a cell's total weight is zero) and, for
+    /// the weighted mode, the margin-squared weighted sums plus
+    /// the per-block best-frame store.
+    fn accumulate(&mut self, scores: Img) {
         match &mut self.sum {
-            None => self.sum = Some(scores),
+            None => self.sum = Some(Img {
+                w: scores.w,
+                h: scores.h,
+                px: scores.px.clone(),
+            }),
             Some(sum) => {
-                if (sum.w, sum.h) != (scores.w, scores.h) {
-                    // Cannot happen under a locked key (grid size is
-                    // a pure function of the slot count); guard
-                    // anyway rather than corrupt the average. The
-                    // frame counts as skipped.
-                    return Err(ReadError {
-                        stage: "sample".into(),
-                        reason: "strip_size_mismatch".into(),
-                    });
-                }
                 for (acc, value) in sum.px.iter_mut().zip(&scores.px) {
                     *acc += value;
                 }
             }
         }
-        self.used += 1;
-        Ok(())
+        if self.options.batch_plain_average {
+            return;
+        }
+        let blocks_x = scores.w / SIDE;
+        let blocks_y = scores.h / SIDE;
+        let nblocks = blocks_x * blocks_y;
+        if self.margin_sum.len() != nblocks {
+            self.margin_sum = vec![0.0; nblocks];
+            self.best_margin = vec![0.0; nblocks];
+        }
+        // This frame's per-block margins (the same 32nd/33rd order
+        // statistic gap read_data uses, on the raw score scale).
+        let mut margins = vec![0.0f32; nblocks];
+        for block in 0..nblocks {
+            let (bx, by) = (block % blocks_x, block / blocks_x);
+            let mut values: Vec<f32> = (0..SIDE * SIDE)
+                .map(|i| scores.at(bx * SIDE + i % SIDE, by * SIDE + i / SIDE))
+                .collect();
+            values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            margins[block] = (values[BLACK_COUNT] - values[BLACK_COUNT - 1]) / 255.0;
+        }
+        // Best-frame preference: a block whose margin in this frame
+        // clears MIN_MARGIN, beats the running best, and dominates
+        // the mean of the frames accumulated before it by 3x or
+        // more is owned by this frame -- its cells are kept
+        // verbatim instead of being averaged with blurrier frames.
+        if self.used >= 1 {
+            let others = self.used as f32;
+            for block in 0..nblocks {
+                let margin = margins[block];
+                let mean_others = self.margin_sum[block] / others;
+                if margin >= MIN_MARGIN
+                    && margin > self.best_margin[block]
+                    && margin >= 3.0 * mean_others
+                {
+                    let (bx, by) = (block % blocks_x, block / blocks_x);
+                    let best = self.best.get_or_insert_with(|| Img {
+                        w: scores.w,
+                        h: scores.h,
+                        px: vec![0.0; scores.px.len()],
+                    });
+                    for dy in 0..SIDE {
+                        for dx in 0..SIDE {
+                            let (x, y) = (bx * SIDE + dx, by * SIDE + dy);
+                            best.px[y * scores.w + x] = scores.at(x, y);
+                        }
+                    }
+                    self.best_margin[block] = margin;
+                }
+            }
+        }
+        for (acc, margin) in self.margin_sum.iter_mut().zip(&margins) {
+            *acc += margin;
+        }
+        let weighted = self.weighted_sum.get_or_insert_with(|| Img {
+            w: scores.w,
+            h: scores.h,
+            px: vec![0.0; scores.px.len()],
+        });
+        let weights = self.weight_sum.get_or_insert_with(|| Img {
+            w: scores.w,
+            h: scores.h,
+            px: vec![0.0; scores.px.len()],
+        });
+        for block in 0..nblocks {
+            let weight = margins[block] * margins[block];
+            if weight == 0.0 {
+                continue;
+            }
+            let (bx, by) = (block % blocks_x, block / blocks_x);
+            for dy in 0..SIDE {
+                for dx in 0..SIDE {
+                    let (x, y) = (bx * SIDE + dx, by * SIDE + dy);
+                    let idx = y * scores.w + x;
+                    weighted.px[idx] += weight * scores.px[idx];
+                    weights.px[idx] += weight;
+                }
+            }
+        }
+    }
+
+    /// The combined score grid the decode runs on: the plain
+    /// average in plain mode (and whenever a single frame was
+    /// accumulated, where every mode coincides with that frame's
+    /// own grid), otherwise the margin-weighted average with
+    /// best-frame blocks substituted verbatim.
+    pub fn combined_grid(&self) -> Option<Img> {
+        let sum = self.sum.as_ref()?;
+        if self.options.batch_plain_average || self.used <= 1 {
+            let divisor = self.used.max(1) as f32;
+            return Some(Img {
+                w: sum.w,
+                h: sum.h,
+                px: sum.px.iter().map(|value| value / divisor).collect(),
+            });
+        }
+        let weighted = self.weighted_sum.as_ref()?;
+        let weights = self.weight_sum.as_ref()?;
+        let mut px: Vec<f32> = weighted
+            .px
+            .iter()
+            .zip(&weights.px)
+            .zip(&sum.px)
+            .map(|((&acc, &w), &plain)| {
+                if w > 0.0 {
+                    acc / w
+                } else {
+                    plain / self.used as f32
+                }
+            })
+            .collect();
+        if let Some(best) = &self.best {
+            let blocks_x = sum.w / SIDE;
+            for (block, &margin) in self.best_margin.iter().enumerate() {
+                if margin <= 0.0 {
+                    continue;
+                }
+                let (bx, by) = (block % blocks_x, block / blocks_x);
+                for dy in 0..SIDE {
+                    for dx in 0..SIDE {
+                        let (x, y) = (bx * SIDE + dx, by * SIDE + dy);
+                        px[y * sum.w + x] = best.at(x, y);
+                    }
+                }
+            }
+        }
+        Some(Img {
+            w: sum.w,
+            h: sum.h,
+            px,
+        })
     }
 
     fn scores_for(&mut self, img: &GrayView<'_>) -> Result<Img, ReadError> {
@@ -1477,6 +1746,7 @@ impl BatchReader {
         ink: &Img,
         corners_detect: &[Point; 4],
         rows: usize,
+        anchor: i32,
     ) -> Result<(Frame, Vec<f64>), AlignmentError> {
         let corners = scale_corners(
             corners_detect,
@@ -1485,7 +1755,7 @@ impl BatchReader {
         );
         let (photo, width, height) = deskew(work, &corners, ink, corners_detect, rows)?;
         let profile = ink_profile(&photo, PAD + width / 2..PAD + width * 7 / 8);
-        let frame = Frame::new(frame_grid(&photo, width, height));
+        let frame = Frame::with_anchor(frame_grid(&photo, width, height), anchor);
         Ok((frame, profile))
     }
 
@@ -1517,8 +1787,8 @@ impl BatchReader {
         let ink = img::adaptive_threshold_inv(&detect, 31, 10.0);
         let corners_detect = ink_quad(&detect, &ink).map_err(alignment_error)?;
         let rows = lock.total_slots * SIDE;
-        let (frame, profile) =
-            Self::geometry(&work, &ink, &corners_detect, rows).map_err(alignment_error)?;
+        let (frame, profile) = Self::geometry(&work, &ink, &corners_detect, rows, lock.anchor)
+            .map_err(alignment_error)?;
         sample_scores(&frame, &profile, rows, lock.total_slots, lock.k)
             .map_err(alignment_error)
     }
@@ -1571,7 +1841,7 @@ impl BatchReader {
             let ks = k_order_with_lead(&options, gate.as_ref().map(|outcome| outcome.k));
             for total_slots in candidates {
                 let rows = total_slots * SIDE;
-                let (frame, profile) = match Self::geometry(&work, &ink, &corners_detect, rows) {
+                let (frame, profile) = match Self::geometry(&work, &ink, &corners_detect, rows, 0) {
                     Ok(products) => products,
                     Err(error) => {
                         note_failure(&mut failure, error);
@@ -1579,17 +1849,51 @@ impl BatchReader {
                     }
                 };
                 for &k in &ks {
-                    match sample_scores(&frame, &profile, rows, total_slots, k) {
-                        Ok(scores) => {
-                            self.lock = Some(BatchLock {
-                                quarter_turns,
-                                total_slots,
-                                k,
-                            });
-                            return Ok(scores);
+                    let scores = match sample_scores(&frame, &profile, rows, total_slots, k) {
+                        Ok(scores) => scores,
+                        Err(error) => {
+                            note_failure(&mut failure, error);
+                            continue;
                         }
-                        Err(error) => note_failure(&mut failure, error),
+                    };
+                    // The first sampled grid also fixes the batch's
+                    // column anchor: if its band numbers do not
+                    // validate, the anchor may be flipped, so the
+                    // +/-1 anchors are sampled before locking. When
+                    // no anchor validates, the nominal one is kept --
+                    // accumulation may still repair the bands.
+                    let slots = sync_slots(k, total_slots);
+                    if assess_bands(&scores, &slots) {
+                        self.lock = Some(BatchLock {
+                            quarter_turns,
+                            total_slots,
+                            k,
+                            anchor: 0,
+                        });
+                        return Ok(scores);
                     }
+                    for delta in [1, -1] {
+                        let shifted = frame.reanchored(delta);
+                        if let Ok(alt) = sample_scores(&shifted, &profile, rows, total_slots, k)
+                        {
+                            if assess_bands(&alt, &slots) {
+                                self.lock = Some(BatchLock {
+                                    quarter_turns,
+                                    total_slots,
+                                    k,
+                                    anchor: delta,
+                                });
+                                return Ok(alt);
+                            }
+                        }
+                    }
+                    self.lock = Some(BatchLock {
+                        quarter_turns,
+                        total_slots,
+                        k,
+                        anchor: 0,
+                    });
+                    return Ok(scores);
                 }
             }
         }
@@ -1603,7 +1907,7 @@ impl BatchReader {
     /// single-frame path's early abort. With no score-producing
     /// frame this returns the first frame's error.
     pub fn decode(&self) -> Result<ReadReport, ReadError> {
-        let (lock, sum) = match (self.lock, &self.sum) {
+        let (lock, _) = match (self.lock, &self.sum) {
             (Some(lock), Some(sum)) => (lock, sum),
             _ => {
                 return Err(self.first_error.clone().unwrap_or_else(|| ReadError {
@@ -1612,12 +1916,7 @@ impl BatchReader {
                 }));
             }
         };
-        let divisor = self.used as f32;
-        let avg = Img {
-            w: sum.w,
-            h: sum.h,
-            px: sum.px.iter().map(|value| value / divisor).collect(),
-        };
+        let avg = self.combined_grid().expect("sum present");
         let total_slots = lock.total_slots;
         let slots = sync_slots(lock.k, total_slots);
         if !assess_bands(&avg, &slots) {
@@ -1626,20 +1925,20 @@ impl BatchReader {
                 reason: "invalid_band_numbers".into(),
             });
         }
-        let (ranks, erasures) = read_data(&data_scores(avg, &slots));
+        let (ranks, erasures, alternates) = read_data_with_alternates(&data_scores(avg, &slots));
         // Same early abort as the single-frame path: with valid
         // band numbers the geometry is right, so an erasure pattern
-        // beyond peeling capacity cannot be rescued.
+        // the decoder's stages cannot solve cannot be rescued.
         if !slots.is_empty()
             && erasures.len() >= 2
-            && !erasures_peelable(&erasures, ranks.len() / BLOCK_COLS, BLOCK_COLS)
+            && !erasures_rescuable(&erasures, ranks.len() / BLOCK_COLS, &alternates)
         {
             return Err(ReadError {
                 stage: Stage::Decode.name().into(),
                 reason: "erasures_remain".into(),
             });
         }
-        match decode_payload(&ranks, BLOCK_COLS, &erasures) {
+        match decode_payload_with_alternates(&ranks, BLOCK_COLS, &erasures, &alternates) {
             Ok(payload) => Ok(ReadReport {
                 payload,
                 bands_found: slots.len(),
@@ -1766,7 +2065,7 @@ mod tests {
         });
         let mut expected: Vec<_> = logical.into_iter().map(Some).collect();
         expected[order[0]] = None;
-        let (ranks, erasures) = read_data(&scores);
+        let (ranks, erasures, _) = read_data_with_alternates(&scores);
         assert_eq!(ranks, expected);
         assert_eq!(erasures, HashSet::from([order[0]]));
     }
@@ -1787,6 +2086,149 @@ mod tests {
             scores.row_mut(slots[1] * SIDE + row)[COLS - BLOCK_COLS..].fill(255.0);
         }
         assert!(!assess_bands(&scores, &slots));
+    }
+
+    /// The exp4 ideal sheet frame (the deskewed frame-grid
+    /// stage's output) for `payload`: the full 352x184 cell grid
+    /// with K=8 sync bands, rendered at PITCH with the frame
+    /// inset and the 4 px border lines.
+    fn wavex_ideal_frame(payload: &[u8]) -> Img {
+        use crate::codec::encode_payload;
+        let logical = encode_payload(payload, BLOCK_COLS).unwrap();
+        let block_rows = logical.len() / BLOCK_COLS;
+        assert_eq!(block_rows, 38);
+        let order = interleave::permutation(block_rows, BLOCK_COLS);
+        let physical = interleave::permute(&logical, &order);
+        let data_cells = crate::cells::ranks_to_cells(&physical, BLOCK_COLS).unwrap();
+        let mut grid: Vec<Vec<bool>> = Vec::new();
+        grid.extend(syncband::start_band().iter().map(|row| row.to_vec()));
+        let mut sync_index = 0;
+        for r in 0..block_rows {
+            grid.extend_from_slice(&data_cells[r * SIDE..(r + 1) * SIDE]);
+            if (r + 1) % 8 == 0 && r + 1 < block_rows {
+                grid.extend(syncband::sync_band(sync_index).iter().map(|row| row.to_vec()));
+                sync_index += 1;
+            }
+        }
+        grid.extend(syncband::end_band().iter().map(|row| row.to_vec()));
+        assert_eq!(grid.len(), 352);
+
+        let (fw, fh) = (938usize, 1778usize);
+        let off = (FRAME_INSET * PITCH as f64).round() as usize;
+        let mut ideal = Img {
+            w: fw,
+            h: fh,
+            px: vec![255.0; fw * fh],
+        };
+        for y in 0..fh {
+            for x in 0..fw {
+                if x < 4 || y < 4 || x >= fw - 4 || y >= fh - 4 {
+                    ideal.px[y * fw + x] = 0.0;
+                }
+            }
+        }
+        for (cy, row) in grid.iter().enumerate() {
+            for (cx, &black) in row.iter().enumerate() {
+                if black {
+                    for dy in 0..PITCH {
+                        for dx in 0..PITCH {
+                            ideal.px[(off + cy * PITCH + dy) * fw + off + cx * PITCH + dx] = 0.0;
+                        }
+                    }
+                }
+            }
+        }
+        ideal
+    }
+
+    /// exp4's wave_x warp (amplitude 2 px) plus a constant x
+    /// shift, applied to the ideal frame.
+    fn wavex_warp(ideal: &Img, shift: f64) -> Img {
+        let (fw, fh) = (ideal.w, ideal.h);
+        Img::from_fn(fw, fh, |x, y| {
+            let dx = 2.0
+                * (std::f64::consts::TAU * x as f64 / fw as f64).sin()
+                * (std::f64::consts::PI * y as f64 / fh as f64).sin();
+            img::sample(ideal, (x as f64 + dx + shift) as f32, y as f32)
+        })
+    }
+
+    /// Read one warped frame through the post-deskew pipeline,
+    /// trying the given anchor deltas in order (band validation,
+    /// then the payload CRC, are the judges).
+    fn wavex_read(frame_img: Img, deltas: &[i32]) -> Option<Vec<u8>> {
+        let slots = sync_slots(8, 44);
+        let base = Frame::new(frame_img);
+        for &delta in deltas {
+            let frame = base.reanchored(delta);
+            let Ok(scores) = sample_grid(&frame, 352, &slots, None) else {
+                continue;
+            };
+            if !assess_bands(&scores, &slots) {
+                continue;
+            }
+            let (ranks, erasures, alternates) =
+                read_data_with_alternates(&data_scores(scores, &slots));
+            if let Ok(out) =
+                decode_payload_with_alternates(&ranks, BLOCK_COLS, &erasures, &alternates)
+            {
+                return Some(out);
+            }
+        }
+        None
+    }
+
+    fn clone_img(img: &Img) -> Img {
+        Img {
+            w: img.w,
+            h: img.h,
+            px: img.px.clone(),
+        }
+    }
+
+    const ANCHOR_FIXTURE_SEED: u64 = 2u64.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+
+    fn wavex_payload(seed: u64) -> Vec<u8> {
+        let mut state = seed;
+        (0..5999)
+            .map(|_| (crate::interleave::splitmix64(&mut state) >> 32) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn anchor_candidates_rescue_wavex_shifts() {
+        // exp4's synthetic benchmark: an ideal sheet frame warped
+        // by wave_x at amplitude 2 px and shifted by -1/0/+1 px.
+        // The nominal column anchor -- a whole-cell rounding of
+        // the left edge's phase -- sits on a rounding cliff for
+        // this fixture family: at some shifts it flips by one
+        // cell and the read collapses (~740 erasures), while a
+        // 1 px input shift lands it correctly. The anchor
+        // candidate set {0, +1, -1} must decode every shift, and
+        // the nominal anchor alone must fail for at least one
+        // shift (otherwise the fixture proves nothing). The seed
+        // was selected by a one-off scan so the fixture sits in
+        // the same clean global-flip regime as exp4's measurement
+        // (the phase landing is payload-dependent; most seeds
+        // scanned behaved exactly like exp4's payload).
+        let payload = wavex_payload(ANCHOR_FIXTURE_SEED);
+        let ideal = wavex_ideal_frame(&payload);
+        let mut nominal_failures = 0;
+        for shift in [-1.0f64, 0.0, 1.0] {
+            let warped = wavex_warp(&ideal, shift);
+            if wavex_read(clone_img(&warped), &[0]).is_none() {
+                nominal_failures += 1;
+            }
+            assert_eq!(
+                wavex_read(warped, &[0, 1, -1]).as_deref(),
+                Some(payload.as_slice()),
+                "shift {shift} must decode with anchor candidates"
+            );
+        }
+        assert!(
+            nominal_failures >= 1,
+            "fixture must exercise the anchor cliff (nominal failures: {nominal_failures})"
+        );
     }
 
     #[test]

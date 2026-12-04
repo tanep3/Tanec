@@ -10,9 +10,11 @@
 //   //                   r.slots, r.k, r.quarter_turns, r.payload_len
 //   // r.ok === false -> r.stage, r.reason (show these in the page log)
 //
-// Batch reading (v0.3.2): average several frames' sampled
+// Batch reading (v0.3.2; margin-weighted accumulation with
+// best-frame blocks since v0.3.3): combine several frames' sampled
 // cell-score grids before decoding — sensor noise is independent
-// frames, the sheet is not.
+// between frames, the sheet is not. Pass plainAverage: true to
+// accReset for the v0.3.2 plain average (A/B comparison).
 //   reader.accReset({ skipRotation: true, slotsHint: 44, kHint: 8 });
 //   const a = reader.accAdd(gray, w, h);
 //   // a.accumulated === true  -> the frame's score grid was averaged in
@@ -80,7 +82,7 @@ export async function loadTanecReader(source) {
   }
 
   function readPhotoOpts(gray, width, height, opts = {}) {
-    const flags = opts.skipRotation ? 1 : 0;
+    const flags = (opts.skipRotation ? 1 : 0) | (opts.plainAverage ? 2 : 0);
     const sHint = opts.slotsHint ?? 0;
     const kHint = opts.kHint ?? 0;
     return callReader(gray, width, height, (ptr, len, w, h) =>
@@ -90,7 +92,7 @@ export async function loadTanecReader(source) {
 
   function accReset(opts = {}) {
     ex.tanec_acc_reset(
-      opts.skipRotation ? 1 : 0,
+      (opts.skipRotation ? 1 : 0) | (opts.plainAverage ? 2 : 0),
       opts.slotsHint ?? 0,
       opts.kHint ?? 0
     );

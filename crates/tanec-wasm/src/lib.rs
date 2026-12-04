@@ -38,7 +38,9 @@
 //! narrowed to hint +/- 1), and `k_hint` (0 = none) is the expected
 //! sync-band spacing K (tried first).
 //! * The batch accumulator (`tanec_acc_reset` / `tanec_acc_add` /
-//!   `tanec_acc_decode`, v0.3.2) averages several frames'
+//!   `tanec_acc_decode`, v0.3.2; margin-weighted accumulation
+//!   with best-frame blocks since v0.3.3, `flags` bit 1 on reset
+//!   selects the plain average) combines several frames'
 //!   sampled cell-score grids before decoding — sensor noise
 //!   is independent between frames, the sheet is not. Reset with the
 //!   fast-path options, feed frames one by one (each add reports
@@ -206,7 +208,8 @@ pub extern "C" fn tanec_read_photo_opts(
 }
 
 // ---------------------------------------------------------------------
-// Stateful score-grid accumulator (v0.3.2): the batch counterpart
+// Stateful score-grid accumulator (v0.3.2; margin-weighted
+// accumulation with best-frame blocks since v0.3.3): the batch counterpart
 // read exports above, shaped for streaming capture. The page resets
 // the accumulator with the fast-path options, feeds each captured
 // frame with `tanec_acc_add` (which runs that frame's geometry and
@@ -229,6 +232,7 @@ fn options_from(flags: u32, s_hint: u32, k_hint: u32) -> ReadOptions {
         slots_hint: (s_hint > 0).then_some(s_hint as usize),
         k_hint: (k_hint > 0).then_some(k_hint as usize),
         camera_gate: flags & 1 != 0,
+        batch_plain_average: flags & 2 != 0,
     }
 }
 
@@ -253,7 +257,9 @@ fn acc_error_json(stage: &str, reason: &str, used: usize, skipped: usize) -> Str
 /// Start a fresh score-grid accumulation. The options are the
 /// `tanec_read_photo_opts` ones (`flags` bit 0 = upright frames +
 /// camera gate, `s_hint` / `k_hint` 0 = none); they apply to every
-/// frame of the batch.
+/// frame of the batch. `flags` bit 1 selects the plain (v0.3.2)
+/// score-grid average instead of the default margin-weighted
+/// accumulation, for A/B comparison.
 #[no_mangle]
 pub extern "C" fn tanec_acc_reset(flags: u32, s_hint: u32, k_hint: u32) {
     let options = options_from(flags, s_hint, k_hint);
