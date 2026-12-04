@@ -30,7 +30,6 @@ pub const DETECT_LONG_EDGE: usize = 1440;
 /// edge, at GATE_PITCH strip pitch.
 pub const GATE_LONG_EDGE: usize = 1024;
 const GATE_PITCH: f64 = 3.0;
-const GATE_PAD: usize = 60;
 /// Total sampling attempts allowed on the gated fast path.
 const FAST_ATTEMPT_BUDGET: usize = 8;
 
@@ -909,9 +908,10 @@ pub struct ReadOptions {
     /// Preferred sync-band spacing K: tried before the defaults.
     pub k_hint: Option<usize>,
     /// Run the cheap camera gate first (the fast path): reject frames
-    /// with no detectable sheet quad or no lockable sync-band lattice
-    /// before paying for deskew and sampling. The gate's confirmed
-    /// geometry leads the main search.
+    /// with no plausible sheet (ink quad, aspect, ink coverage)
+    /// before paying for deskew and sampling. The gate's estimated
+    /// geometry leads the main search. The gate never looks for the
+    /// sync lattice -- see camera_gate's docs for why.
     pub camera_gate: bool,
 }
 
@@ -930,24 +930,19 @@ fn k_order(options: &ReadOptions) -> Vec<usize> {
     order
 }
 
-/// What the camera gate confirmed about a frame, reused as leading
+/// What the camera gate estimated about a frame, reused as leading
 /// candidates by the main search.
 struct GateOutcome {
     total_slots: usize,
     k: usize,
 }
 
-enum GateAttempt {
-    Pass(GateOutcome),
-    NoLattice,
-}
-
 /// Area-average downscale: every output pixel is the coverage-
 /// weighted mean of the source box it maps to. Unlike the
 /// point-sampled bilinear resampling used elsewhere this is a true
 /// decimation filter — point-sampling a fine cell grid folds it
-/// into low-frequency moire, while the gate's lattice search works
-/// on the thresholded result either way, so the copy stays faithful
+/// into low-frequency moire, while the gate works on the
+/// thresholded result either way, so the copy stays faithful
 /// for the quad detection too.
 fn downscale_area(img: &Img, w: usize, h: usize) -> Img {
     if img.w <= w && img.h <= h {
@@ -1004,11 +999,19 @@ fn downscale_area(img: &Img, w: usize, h: usize) -> Img {
 }
 
 /// ReadOptions.camera_gate's admission test. The gate answers one
-/// question cheaply — does this frame contain a Tanec sheet whose
-/// sync lattice locks? — on a small anti-aliased copy: sheet quad,
-/// a coarse deskew of the thresholded ink, and the sync-lattice
-/// search over the caller's slot/K candidates. A frame without a
-/// lockable lattice (no sheet, wrong subject, hopeless blur) is
+/// question cheaply -- does this frame contain something shaped
+/// like a Tanec sheet? -- on a small anti-aliased copy: an ink quad
+/// (via ink_quad), an aspect that maps to a plausible slot count,
+/// and an ink coverage inside the quad in the band a printed sheet
+/// produces (its cells are half black by construction, so a real
+/// sheet lands mid-band; a solid dark object saturates the band
+/// and a faint ghost barely registers). The gate deliberately does
+/// NOT look for the sync lattice: on a small, not-yet-deskewed copy
+/// the timing pattern's single-cell stripes wash out (a 720 px-wide
+/// camera frame leaves ~2.7 px per cell), so requiring dips here
+/// discards frames the main pipeline reads perfectly well -- the
+/// main pipeline searches for dips after deskew, on the normalized
+/// strip, where they survive. A frame with no plausible sheet is
 /// rejected here with stage "gate", before any of the expensive
 /// contour, deskew, or sampling stages run; that early discard is
 /// the camera path's normal mode of operation. A frame that passes
@@ -1034,100 +1037,36 @@ fn camera_gate(work: &Img, options: &ReadOptions) -> Result<GateOutcome, ReadErr
         .slots_hint
         .map(|hint| hint as i64)
         .unwrap_or(estimate);
-    for total_slots in [center, center + 1, center - 1]
-        .into_iter()
-        .filter(|&slot| (8..=160).contains(&slot))
-        .map(|slot| slot as usize)
-    {
-        match gate_attempt(&ink, &corners, total_slots, options) {
-            GateAttempt::Pass(outcome) => return Ok(outcome),
-            GateAttempt::NoLattice => continue,
-        }
+    if !(8..=160).contains(&center) {
+        return Err(gate_err("implausible_sheet_geometry"));
     }
-    Err(gate_err("sync_dip_not_found"))
+    // Coverage: warp the thresholded ink into the sheet rectangle
+    // and average it. No rotation search, no lattice -- just the
+    // dark-coverage plausibility described above.
+    let total_slots = center as usize;
+    let rows = total_slots * SIDE;
+    let width = ((COLS as f64 + 2.0 * FRAME_INSET) * GATE_PITCH).round_ties_even() as usize;
+    let height = ((rows as f64 + 2.0 * FRAME_INSET) * GATE_PITCH).round_ties_even() as usize;
+    let target = [
+        [0.0, 0.0],
+        [width as f64, 0.0],
+        [width as f64, height as f64],
+        [0.0, height as f64],
+    ];
+    let transform = img::perspective_transform(&corners, &target)
+        .ok_or_else(|| gate_err("invalid_ink_blob_corners"))?;
+    let strip = img::warp_perspective(&ink, transform, width, height);
+    let coverage = strip.px.iter().map(|&v| v as f64 / 255.0).sum::<f64>()
+        / strip.px.len().max(1) as f64;
+    if !(0.15..=0.85).contains(&coverage) {
+        return Err(gate_err("implausible_ink_coverage"));
+    }
+    Ok(GateOutcome {
+        total_slots,
+        k: k_order(options)[0],
+    })
 }
 
-fn gate_attempt(
-    ink: &Img,
-    corners: &[Point; 4],
-    total_slots: usize,
-    options: &ReadOptions,
-) -> GateAttempt {
-    let rows = total_slots * SIDE;
-    let pitch = GATE_PITCH;
-    let width = ((COLS as f64 + 2.0 * FRAME_INSET) * pitch).round_ties_even() as usize;
-    let height = ((rows as f64 + 2.0 * FRAME_INSET) * pitch).round_ties_even() as usize;
-    let (w, h) = (width + 2 * GATE_PAD, height + 2 * GATE_PAD);
-    let (pad, right, bottom) = (
-        GATE_PAD as f64,
-        (GATE_PAD + width) as f64,
-        (GATE_PAD + height) as f64,
-    );
-    let target = [[pad, pad], [right, pad], [right, bottom], [pad, bottom]];
-    let Some(transform) = img::perspective_transform(corners, &target) else {
-        return GateAttempt::NoLattice;
-    };
-    let mut strip_ink = img::warp_perspective(ink, transform, w, h);
-    for value in &mut strip_ink.px {
-        *value = value.round();
-    }
-    // Residual-rotation search on the ink strip, scored by the
-    // sharpness of its row profile (the same statistic the main
-    // deskew uses; the lattice only needs the bands levelled, so
-    // this coarse pass is enough).
-    let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
-    let (left, right) = (GATE_PAD + width / 4, GATE_PAD + 3 * width / 4);
-    let mut best = (f64::NEG_INFINITY, [0.0; 6]);
-    for step in 0..17 {
-        let angle = -1.2 + step as f64 * 0.15;
-        let matrix = img::rotation_matrix_2d(cx, cy, angle);
-        let rotated = img::warp_affine(
-            &strip_ink,
-            matrix,
-            left..right,
-            GATE_PAD..GATE_PAD + height,
-        );
-        let profile: Vec<_> = (0..height)
-            .map(|y| {
-                rotated.row(y).iter().filter(|&&v| v >= 120.5).count() as f64
-                    / (right - left) as f64
-            })
-            .collect();
-        let d1: Vec<_> = profile.windows(2).map(|pair| pair[1] - pair[0]).collect();
-        let d2: Vec<_> = d1.windows(2).map(|pair| pair[1] - pair[0]).collect();
-        let sharpness = d2
-            .windows(2)
-            .map(|pair| (pair[1] - pair[0]).powi(2))
-            .sum::<f64>()
-            / (height - 3) as f64;
-        if sharpness > best.0 {
-            best = (sharpness, matrix);
-        }
-    }
-    let rotated = img::warp_affine(&strip_ink, best.1, 0..w, 0..h);
-    let col0 = GATE_PAD + width / 2;
-    let col1 = GATE_PAD + width * 7 / 8;
-    let profile: Vec<_> = (0..h)
-        .map(|y| {
-            rotated.row(y)[col0..col1]
-                .iter()
-                .filter(|&&v| v >= 120.5)
-                .count() as f64
-                / (col1 - col0) as f64
-        })
-        .collect();
-    for k in k_order(options) {
-        let slots = sync_slots(k, total_slots);
-        let targets: Vec<f64> = slots
-            .iter()
-            .map(|&slot| GATE_PAD as f64 + ((slot * SIDE + 4) as f64 + FRAME_INSET) * pitch)
-            .collect();
-        if sync_lattice(&profile, &targets, pitch, None).is_ok() {
-            return GateAttempt::Pass(GateOutcome { total_slots, k });
-        }
-    }
-    GateAttempt::NoLattice
-}
 /// Decode one photo with the full default search.
 pub fn read_photo(img: &GrayView<'_>) -> Result<ReadReport, ReadError> {
     read_photo_with_options(img, &ReadOptions::default())
@@ -1158,8 +1097,8 @@ pub fn read_photo_with_options(
     // Camera gate (fast path): run before everything else on the
     // upright capped frame. A rejection returns immediately with
     // stage "gate" — no contour detection, deskew, or sampling is
-    // paid for a frame that cannot succeed. On a pass, the gate's
-    // confirmed geometry leads the main search below.
+    // paid for a frame with no plausible sheet. On a pass, the
+    // gate's estimated geometry leads the main search below.
     let mut gate: Option<GateOutcome> = None;
     let mut gated_work: Option<Img> = None;
     if options.camera_gate {

@@ -172,9 +172,10 @@ pub extern "C" fn tanec_read_photo(ptr: *const u8, len: usize, width: u32, heigh
 /// `tanec_read_photo`.
 ///
 /// * `flags` bit 0: skip the orientation search (upright only) and
-///   run the camera gate first: frames with no sheet quad or no
-///   lockable sync lattice are rejected at stage "gate" before the
-///   expensive stages run.
+///   run the camera gate first: frames with no plausible sheet
+///   (ink quad, aspect, ink coverage) are rejected at stage "gate"
+///   before the expensive stages run. The gate does not search for
+///   the sync lattice; that stays with the main pipeline.
 /// * `s_hint`: expected total slot count, 0 = no hint. Tried first;
 ///   the slot search narrows to hint +/- 1.
 /// * `k_hint`: expected sync-band spacing K, 0 = no hint. Tried
