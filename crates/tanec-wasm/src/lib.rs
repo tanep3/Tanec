@@ -37,8 +37,17 @@
 //! (0 = none) is the expected total slot count (tried first, search
 //! narrowed to hint +/- 1), and `k_hint` (0 = none) is the expected
 //! sync-band spacing K (tried first).
+//! * The batch accumulator (`tanec_acc_reset` / `tanec_acc_add` /
+//!   `tanec_acc_decode`, v0.3.2) averages several frames'
+//!   sampled cell-score grids before decoding — sensor noise
+//!   is independent between frames, the sheet is not. Reset with the
+//!   fast-path options, feed frames one by one (each add reports
+//!   whether the frame's strip was accumulated or why it was
+//!   skipped), then decode once; the decode result buffer is the
+//!   read format plus `frames_used` / `frames_skipped` in its
+//!   JSON metadata.
 
-use tanec_core::{read_photo_with_options, GrayView, ReadOptions};
+use tanec_core::{read_photo_with_options, BatchReader, GrayView, ReadOptions};
 
 const VERSION: &str = concat!("tanec-wasm ", env!("CARGO_PKG_VERSION"));
 
@@ -193,11 +202,166 @@ pub extern "C" fn tanec_read_photo_opts(
     s_hint: u32,
     k_hint: u32,
 ) -> *mut u8 {
-    let options = ReadOptions {
+    run_read(ptr, len, width, height, &options_from(flags, s_hint, k_hint))
+}
+
+// ---------------------------------------------------------------------
+// Stateful score-grid accumulator (v0.3.2): the batch counterpart
+// read exports above, shaped for streaming capture. The page resets
+// the accumulator with the fast-path options, feeds each captured
+// frame with `tanec_acc_add` (which runs that frame's geometry and
+// averages its sampled score grid in, or reports the stage/reason
+// frame was skipped for), and calls `tanec_acc_decode` to run the
+// single decode over the averaged grid. The result buffer format is
+// the read format; the decode JSON additionally carries
+// `frames_used` / `frames_skipped`.
+// ---------------------------------------------------------------------
+
+use std::cell::RefCell;
+
+thread_local! {
+    static ACC: RefCell<Option<BatchReader>> = const { RefCell::new(None) };
+}
+
+fn options_from(flags: u32, s_hint: u32, k_hint: u32) -> ReadOptions {
+    ReadOptions {
         skip_rotation: flags & 1 != 0,
         slots_hint: (s_hint > 0).then_some(s_hint as usize),
         k_hint: (k_hint > 0).then_some(k_hint as usize),
         camera_gate: flags & 1 != 0,
+    }
+}
+
+fn acc_counts() -> (usize, usize) {
+    ACC.with(|acc| match &*acc.borrow() {
+        Some(reader) => (reader.frames_used(), reader.frames_skipped()),
+        None => (0, 0),
+    })
+}
+
+fn acc_error_json(stage: &str, reason: &str, used: usize, skipped: usize) -> String {
+    format!(
+        "{{\"ok\":false,\"version\":\"{}\",\"accumulated\":false,\"stage\":\"{}\",\"reason\":\"{}\",\"frames_used\":{},\"frames_skipped\":{},\"payload_len\":0}}",
+        VERSION,
+        json_escape(stage),
+        json_escape(reason),
+        used,
+        skipped
+    )
+}
+
+/// Start a fresh score-grid accumulation. The options are the
+/// `tanec_read_photo_opts` ones (`flags` bit 0 = upright frames +
+/// camera gate, `s_hint` / `k_hint` 0 = none); they apply to every
+/// frame of the batch.
+#[no_mangle]
+pub extern "C" fn tanec_acc_reset(flags: u32, s_hint: u32, k_hint: u32) {
+    let options = options_from(flags, s_hint, k_hint);
+    ACC.with(|acc| *acc.borrow_mut() = Some(BatchReader::new(&options)));
+}
+
+/// Feed one grayscale frame (`width * height` bytes at `ptr`) into
+/// the accumulator. Returns a result buffer whose JSON reports
+/// `accumulated: true` (the frame's score grid was averaged in) or
+/// `accumulated: false` with the `stage`/`reason` the frame was
+/// skipped for; either way it carries the running `frames_used` /
+/// `frames_skipped` counts. A skipped frame never aborts the batch.
+///
+/// # Safety
+/// `ptr` must point to `len` readable bytes.
+#[no_mangle]
+pub extern "C" fn tanec_acc_add(ptr: *const u8, len: usize, width: u32, height: u32) -> *mut u8 {
+    let expected = (width as usize).saturating_mul(height as usize);
+    if len != expected {
+        let (used, skipped) = acc_counts();
+        let json = acc_error_json(
+            "input",
+            &format!("gray buffer length {len} != width*height {expected}"),
+            used,
+            skipped,
+        );
+        return result_buffer(0, &json, &[]);
+    }
+    let data = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let view = GrayView {
+        width: width as usize,
+        height: height as usize,
+        data,
     };
-    run_read(ptr, len, width, height, &options)
+    ACC.with(|acc| {
+        let mut acc = acc.borrow_mut();
+        match acc.as_mut() {
+            None => {
+                let json = acc_error_json("input", "accumulator_not_initialized", 0, 0);
+                result_buffer(0, &json, &[])
+            }
+            Some(reader) => match reader.add_frame(&view) {
+                Ok(()) => {
+                    let json = format!(
+                        "{{\"ok\":true,\"version\":\"{}\",\"accumulated\":true,\"frames_used\":{},\"frames_skipped\":{},\"payload_len\":0}}",
+                        VERSION,
+                        reader.frames_used(),
+                        reader.frames_skipped()
+                    );
+                    result_buffer(1, &json, &[])
+                }
+                Err(e) => {
+                    let json = acc_error_json(
+                        &e.stage,
+                        &e.reason,
+                        reader.frames_used(),
+                        reader.frames_skipped(),
+                    );
+                    result_buffer(0, &json, &[])
+                }
+            },
+        }
+    })
+}
+
+/// Decode the accumulated strips. Result buffer format is identical
+/// to `tanec_read_photo`; the success JSON additionally carries
+/// `frames_used` / `frames_skipped`. The accumulator keeps its state,
+/// so more frames can be added and decode called again.
+#[no_mangle]
+pub extern "C" fn tanec_acc_decode() -> *mut u8 {
+    ACC.with(|acc| {
+        let acc = acc.borrow();
+        match &*acc {
+            None => {
+                let json = format!(
+                    "{{\"ok\":false,\"version\":\"{}\",\"stage\":\"input\",\"reason\":\"accumulator_not_initialized\"}}",
+                    VERSION
+                );
+                result_buffer(0, &json, &[])
+            }
+            Some(reader) => match reader.decode() {
+                Ok(r) => {
+                    let json = format!(
+                        "{{\"ok\":true,\"version\":\"{}\",\"bands_found\":{},\"band_numbers_ok\":{},\"erasures\":{},\"slots\":{},\"k\":{},\"quarter_turns\":{},\"frames_used\":{},\"frames_skipped\":{},\"payload_len\":{}}}",
+                        VERSION,
+                        r.bands_found,
+                        r.band_numbers_ok,
+                        r.erasures,
+                        r.total_slots,
+                        r.k,
+                        r.quarter_turns,
+                        r.frames_used,
+                        r.frames_skipped,
+                        r.payload.len()
+                    );
+                    result_buffer(1, &json, &r.payload)
+                }
+                Err(e) => {
+                    let json = format!(
+                        "{{\"ok\":false,\"version\":\"{}\",\"stage\":\"{}\",\"reason\":\"{}\"}}",
+                        VERSION,
+                        json_escape(&e.stage),
+                        json_escape(&e.reason)
+                    );
+                    result_buffer(0, &json, &[])
+                }
+            },
+        }
+    })
 }

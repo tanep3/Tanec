@@ -49,6 +49,12 @@ pub struct ReadReport {
     pub total_slots: usize,
     pub k: usize,
     pub quarter_turns: usize,
+    /// Frames averaged into the strip this report was decoded
+    /// from (1 for the single-frame readers).
+    pub frames_used: usize,
+    /// Frames fed to the batch reader that produced no strip
+    /// and were skipped (0 for the single-frame readers).
+    pub frames_skipped: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1220,6 +1226,8 @@ pub fn read_photo_with_options(
                             total_slots,
                             k,
                             quarter_turns,
+                            frames_used: 1,
+                            frames_skipped: 0,
                         });
                     }
                     Err(error) => {
@@ -1240,6 +1248,431 @@ pub fn read_photo_with_options(
         reason: reason.into(),
         stage: stage.name().into(),
     })
+}
+
+
+
+
+
+// ---------------------------------------------------------------------
+// Batch reading: multi-frame accumulation on the sampled score grid.
+//
+// A single camera frame often carries too much sensor noise for the
+// soft-decision margins to survive: blocks fall below MIN_MARGIN and
+// the erasure count overflows the product code. The noise is
+// independent between frames while the sheet is not, so averaging
+// several frames before the decode restores the margins.
+//
+// The accumulation unit is the sampled cell-score grid — the output
+// of `sample_grid`, one f32 per logical cell. Two more-upstream
+// accumulation points were implemented and measured first, and both
+// failed on frames that decode individually:
+//   * Averaging the deskewed photos: each frame's quad and
+//     residual-rotation estimates jitter by a pixel / an angle step,
+//     so a pixel-space average smears the cell edges it was meant
+//     to clean (two good frames averaged this way fail to decode,
+//     while a frame averaged with itself reproduces its decode).
+//   * Averaging the `Frame` bundles (grid image, column centers,
+//     strip): inconsistent — one pair improved, another pair that
+//     decodes singly failed its band numbers. The bundle carries
+//     coordinate maps whose phase normalization is periodic (a
+//     whole-cell ambiguity), so their element-wise average is not
+//     a well-posed estimate.
+// The score grid has neither problem: every per-frame estimate
+// (quad, deskew, frame grid, band paths, phase centers) is applied
+// to that frame's own pixels first, and what remains is one value
+// per logical cell, in register across frames by construction. The
+// band numbers benefit too — they are assessed on the averaged
+// grid, so the number-field cells get the same noise reduction as
+// the data cells. Geometry and sampling therefore run per frame;
+// band assessment and the payload decode run once, on the average.
+//
+// The first frame that yields a score grid locks the trial key —
+// orientation, total slot count, and K — and later frames reuse it
+// verbatim: their own quads are still located individually, only
+// the search is skipped. (The averaged grid is sampled for the
+// locked K's slot layout, so the decode cannot revisit other K
+// values; the key search probes K in the usual order on the first
+// frame, where the lattice match identifies it.) A frame whose
+// geometry or sampling fails under the locked key is skipped and
+// counted, never averaged in. With exactly one grid the average is
+// that grid itself (x / 1 is exact), so a one-frame batch decodes
+// the same scores a single-frame read would.
+// ---------------------------------------------------------------------
+
+/// The trial key locked by the first score-producing frame of a
+/// batch.
+#[derive(Clone, Copy)]
+struct BatchLock {
+    quarter_turns: usize,
+    total_slots: usize,
+    k: usize,
+}
+
+fn note_failure(slot: &mut Option<AlignmentError>, error: AlignmentError) {
+    if slot.is_none_or(|previous| error.0 > previous.0) {
+        *slot = Some(error);
+    }
+}
+
+fn alignment_error(error: AlignmentError) -> ReadError {
+    ReadError {
+        stage: error.0.name().into(),
+        reason: error.1.into(),
+    }
+}
+
+/// Slot candidates for one orientation, in the single-frame search's
+/// order: hint window (or aspect estimate +/- 4), nearest first, with
+/// the camera gate's estimate leading when present.
+fn slot_candidates(estimate: i64, options: &ReadOptions, gate: Option<&GateOutcome>) -> Vec<usize> {
+    let (center, radius) = match options.slots_hint {
+        Some(hint) => (hint as i64, 1),
+        None => (estimate, 4),
+    };
+    let low = center.saturating_sub(radius).max(8);
+    let high = center.saturating_add(radius).min(160);
+    let mut candidates: Vec<_> = (low..=high).collect();
+    candidates.sort_by_key(|&slot| slot.abs_diff(center));
+    if let Some(outcome) = gate {
+        let lead = outcome.total_slots as i64;
+        candidates.retain(|&slot| slot != lead);
+        candidates.insert(0, lead);
+    }
+    candidates.into_iter().map(|slot| slot as usize).collect()
+}
+
+fn k_order_with_lead(options: &ReadOptions, lead: Option<usize>) -> Vec<usize> {
+    let mut order = k_order(options);
+    if let Some(k) = lead {
+        order.retain(|&x| x != k);
+        order.insert(0, k);
+    }
+    order
+}
+
+/// Sample one frame's cell-score grid for a (slot count, K) pair,
+/// with the single-frame path's hint computation: the deskewed
+/// photo's profile lattice, when it matches, guides the strip
+/// lattice inside `sample_grid`.
+fn sample_scores(
+    frame: &Frame,
+    profile: &[f64],
+    rows: usize,
+    total_slots: usize,
+    k: usize,
+) -> Result<Img, AlignmentError> {
+    let slots = sync_slots(k, total_slots);
+    let hints = sync_lattice(profile, &targets(&slots, PAD), PITCH as f64, None)
+        .ok()
+        .map(|dips| {
+            dips.into_iter()
+                .map(|dip| dip - PAD as f64)
+                .collect::<Vec<_>>()
+        });
+    sample_grid(frame, rows, &slots, hints.as_deref())
+}
+
+/// Incremental multi-frame reader: feed frames with
+/// [`BatchReader::add_frame`], then call [`BatchReader::decode`].
+/// The decode runs once, over the averaged score grids (see the
+/// batch-reading notes above).
+pub struct BatchReader {
+    options: ReadOptions,
+    lock: Option<BatchLock>,
+    sum: Option<Img>,
+    used: usize,
+    seen: usize,
+    first_error: Option<ReadError>,
+}
+
+impl BatchReader {
+    pub fn new(options: &ReadOptions) -> Self {
+        Self {
+            options: *options,
+            lock: None,
+            sum: None,
+            used: 0,
+            seen: 0,
+            first_error: None,
+        }
+    }
+
+    /// Frames that produced a score grid and were averaged in.
+    pub fn frames_used(&self) -> usize {
+        self.used
+    }
+
+    /// Frames seen but skipped (their geometry or sampling failed).
+    pub fn frames_skipped(&self) -> usize {
+        self.seen - self.used
+    }
+
+    /// Feed one frame. `Ok(())` means the frame produced a score
+    /// grid and was averaged in; `Err` means the frame was skipped —
+    /// the error describes where it failed — and the batch
+    /// continues. The first frame's error is retained for
+    /// [`BatchReader::decode`] in case no frame ever produces a
+    /// grid.
+    pub fn add_frame(&mut self, img: &GrayView<'_>) -> Result<(), ReadError> {
+        let first = self.seen == 0;
+        self.seen += 1;
+        if img.width == 0
+            || img.height == 0
+            || img.width.checked_mul(img.height) != Some(img.data.len())
+        {
+            let error = ReadError {
+                stage: "input".into(),
+                reason: "image_unreadable".into(),
+            };
+            if first {
+                self.first_error = Some(error.clone());
+            }
+            return Err(error);
+        }
+        let scores = match self.scores_for(img) {
+            Ok(scores) => scores,
+            Err(error) => {
+                if first {
+                    self.first_error = Some(error.clone());
+                }
+                return Err(error);
+            }
+        };
+        match &mut self.sum {
+            None => self.sum = Some(scores),
+            Some(sum) => {
+                if (sum.w, sum.h) != (scores.w, scores.h) {
+                    // Cannot happen under a locked key (grid size is
+                    // a pure function of the slot count); guard
+                    // anyway rather than corrupt the average. The
+                    // frame counts as skipped.
+                    return Err(ReadError {
+                        stage: "sample".into(),
+                        reason: "strip_size_mismatch".into(),
+                    });
+                }
+                for (acc, value) in sum.px.iter_mut().zip(&scores.px) {
+                    *acc += value;
+                }
+            }
+        }
+        self.used += 1;
+        Ok(())
+    }
+
+    fn scores_for(&mut self, img: &GrayView<'_>) -> Result<Img, ReadError> {
+        if let Some(lock) = self.lock {
+            return self.locked_scores(img, &lock);
+        }
+        self.key_search(img)
+    }
+
+    /// The per-frame geometry pipeline: entry cap, quad detection
+    /// on the downscaled copy, deskew at `rows`, frame grid — plus
+    /// the deskewed photo's ink profile, which the sampling hints
+    /// are computed from.
+    fn geometry(
+        work: &Img,
+        ink: &Img,
+        corners_detect: &[Point; 4],
+        rows: usize,
+    ) -> Result<(Frame, Vec<f64>), AlignmentError> {
+        let corners = scale_corners(
+            corners_detect,
+            work.w as f64 / ink.w as f64,
+            work.h as f64 / ink.h as f64,
+        );
+        let (photo, width, height) = deskew(work, &corners, ink, corners_detect, rows)?;
+        let profile = ink_profile(&photo, PAD + width / 2..PAD + width * 7 / 8);
+        let frame = Frame::new(frame_grid(&photo, width, height));
+        Ok((frame, profile))
+    }
+
+    /// Admit a frame through the camera gate when enabled, returning
+    /// the upright capped image for reuse as the turns=0 work image.
+    fn gate_admit(&self, img: &GrayView<'_>) -> Result<Option<Img>, ReadError> {
+        if self.options.camera_gate {
+            let work0 = capped_rotated(img, 0, ENTRY_CAP);
+            camera_gate(&work0, &self.options)?;
+            return Ok(Some(work0));
+        }
+        Ok(None)
+    }
+
+    /// Scores for a frame under the locked key: gate admission (when
+    /// enabled), its own quad, the pipeline at the locked row count,
+    /// and sampling for the locked K.
+    fn locked_scores(&self, img: &GrayView<'_>, lock: &BatchLock) -> Result<Img, ReadError> {
+        let gated_work = self.gate_admit(img)?;
+        let work = if lock.quarter_turns == 0 {
+            match gated_work {
+                Some(work0) => work0,
+                None => capped_rotated(img, 0, ENTRY_CAP),
+            }
+        } else {
+            capped_rotated(img, lock.quarter_turns, ENTRY_CAP)
+        };
+        let detect = downscale_to(&work, DETECT_LONG_EDGE);
+        let ink = img::adaptive_threshold_inv(&detect, 31, 10.0);
+        let corners_detect = ink_quad(&detect, &ink).map_err(alignment_error)?;
+        let rows = lock.total_slots * SIDE;
+        let (frame, profile) =
+            Self::geometry(&work, &ink, &corners_detect, rows).map_err(alignment_error)?;
+        sample_scores(&frame, &profile, rows, lock.total_slots, lock.k)
+            .map_err(alignment_error)
+    }
+
+    /// The key search, run on the first frame that reaches it: the
+    /// single-frame candidate order (rotations, then slot counts,
+    /// then K), but stopping at the score grid. The first candidate
+    /// whose sampling succeeds locks the key; this frame's grid is
+    /// the first accumulation.
+    fn key_search(&mut self, img: &GrayView<'_>) -> Result<Img, ReadError> {
+        let options = self.options;
+        let mut failure: Option<AlignmentError> = None;
+        let rotations: &[usize] = if options.skip_rotation { &[0] } else { &[0, 1, 2, 3] };
+        let mut gate: Option<GateOutcome> = None;
+        let mut gated_work: Option<Img> = None;
+        if options.camera_gate {
+            let work0 = capped_rotated(img, 0, ENTRY_CAP);
+            gate = Some(camera_gate(&work0, &options)?);
+            gated_work = Some(work0);
+        }
+        for &quarter_turns in rotations {
+            let work = if quarter_turns == 0 {
+                match gated_work.take() {
+                    Some(work0) => work0,
+                    None => capped_rotated(img, quarter_turns, ENTRY_CAP),
+                }
+            } else {
+                capped_rotated(img, quarter_turns, ENTRY_CAP)
+            };
+            let detect = downscale_to(&work, DETECT_LONG_EDGE);
+            let ink = img::adaptive_threshold_inv(&detect, 31, 10.0);
+            let corners_detect = match ink_quad(&detect, &ink) {
+                Ok(corners) => corners,
+                Err(error) => {
+                    note_failure(&mut failure, error);
+                    continue;
+                }
+            };
+            let corners = scale_corners(
+                &corners_detect,
+                work.w as f64 / detect.w as f64,
+                work.h as f64 / detect.h as f64,
+            );
+            let [tl, tr, br, bl] = corners;
+            let aspect = (img::distance(tl, bl) + img::distance(tr, br))
+                / (img::distance(tl, tr) + img::distance(bl, br));
+            let height_cells = aspect * (COLS as f64 + 2.0 * FRAME_INSET) - 2.0 * FRAME_INSET;
+            let estimate = (height_cells / SIDE as f64).round_ties_even() as i64;
+            let candidates = slot_candidates(estimate, &options, gate.as_ref());
+            let ks = k_order_with_lead(&options, gate.as_ref().map(|outcome| outcome.k));
+            for total_slots in candidates {
+                let rows = total_slots * SIDE;
+                let (frame, profile) = match Self::geometry(&work, &ink, &corners_detect, rows) {
+                    Ok(products) => products,
+                    Err(error) => {
+                        note_failure(&mut failure, error);
+                        continue;
+                    }
+                };
+                for &k in &ks {
+                    match sample_scores(&frame, &profile, rows, total_slots, k) {
+                        Ok(scores) => {
+                            self.lock = Some(BatchLock {
+                                quarter_turns,
+                                total_slots,
+                                k,
+                            });
+                            return Ok(scores);
+                        }
+                        Err(error) => note_failure(&mut failure, error),
+                    }
+                }
+            }
+        }
+        Err(alignment_error(
+            failure.unwrap_or((Stage::Deskew, "invalid_structure")),
+        ))
+    }
+
+    /// Decode the averaged score grids: band assessment and the
+    /// payload decode run once, on the average, with the
+    /// single-frame path's early abort. With no score-producing
+    /// frame this returns the first frame's error.
+    pub fn decode(&self) -> Result<ReadReport, ReadError> {
+        let (lock, sum) = match (self.lock, &self.sum) {
+            (Some(lock), Some(sum)) => (lock, sum),
+            _ => {
+                return Err(self.first_error.clone().unwrap_or_else(|| ReadError {
+                    stage: "input".into(),
+                    reason: "no_frames".into(),
+                }));
+            }
+        };
+        let divisor = self.used as f32;
+        let avg = Img {
+            w: sum.w,
+            h: sum.h,
+            px: sum.px.iter().map(|value| value / divisor).collect(),
+        };
+        let total_slots = lock.total_slots;
+        let slots = sync_slots(lock.k, total_slots);
+        if !assess_bands(&avg, &slots) {
+            return Err(ReadError {
+                stage: Stage::Bands.name().into(),
+                reason: "invalid_band_numbers".into(),
+            });
+        }
+        let (ranks, erasures) = read_data(&data_scores(avg, &slots));
+        // Same early abort as the single-frame path: with valid
+        // band numbers the geometry is right, so an erasure pattern
+        // beyond peeling capacity cannot be rescued.
+        if !slots.is_empty()
+            && erasures.len() >= 2
+            && !erasures_peelable(&erasures, ranks.len() / BLOCK_COLS, BLOCK_COLS)
+        {
+            return Err(ReadError {
+                stage: Stage::Decode.name().into(),
+                reason: "erasures_remain".into(),
+            });
+        }
+        match decode_payload(&ranks, BLOCK_COLS, &erasures) {
+            Ok(payload) => Ok(ReadReport {
+                payload,
+                bands_found: slots.len(),
+                band_numbers_ok: true,
+                erasures: erasures.len(),
+                total_slots,
+                k: lock.k,
+                quarter_turns: lock.quarter_turns,
+                frames_used: self.used,
+                frames_skipped: self.frames_skipped(),
+            }),
+            Err(error) => Err(ReadError {
+                stage: Stage::Decode.name().into(),
+                reason: error.reason.into(),
+            }),
+        }
+    }
+}
+
+/// Decode one sheet from several frames of it: each frame's
+/// cell-score grid is computed with [`BatchReader`]'s geometry and
+/// sampling, and the grids are averaged before the single decode.
+/// Convenience wrapper over [`BatchReader`] for callers that
+/// already hold all the frames.
+pub fn read_photo_batch(
+    frames: &[GrayView<'_>],
+    options: &ReadOptions,
+) -> Result<ReadReport, ReadError> {
+    let mut reader = BatchReader::new(options);
+    for frame in frames {
+        let _ = reader.add_frame(frame);
+    }
+    reader.decode()
 }
 
 #[cfg(test)]

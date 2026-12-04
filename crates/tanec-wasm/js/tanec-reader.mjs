@@ -10,6 +10,17 @@
 //   //                   r.slots, r.k, r.quarter_turns, r.payload_len
 //   // r.ok === false -> r.stage, r.reason (show these in the page log)
 //
+// Batch reading (v0.3.2): average several frames' sampled
+// cell-score grids before decoding — sensor noise is independent
+// frames, the sheet is not.
+//   reader.accReset({ skipRotation: true, slotsHint: 44, kHint: 8 });
+//   const a = reader.accAdd(gray, w, h);
+//   // a.accumulated === true  -> the frame's score grid was averaged in
+//   // a.accumulated === false -> a.stage, a.reason (frame skipped)
+//   const r = reader.accDecode();
+//   // same result shape as readPhoto, plus r.frames_used and
+//   // r.frames_skipped.
+//
 // Fast path for live camera frames (upright, known sheet size):
 //   const f = reader.readPhotoOpts(gray, w, h,
 //     { skipRotation: true, slotsHint: 44, kHint: 8 });
@@ -77,5 +88,23 @@ export async function loadTanecReader(source) {
     );
   }
 
-  return { version, readPhoto, readPhotoOpts };
+  function accReset(opts = {}) {
+    ex.tanec_acc_reset(
+      opts.skipRotation ? 1 : 0,
+      opts.slotsHint ?? 0,
+      opts.kHint ?? 0
+    );
+  }
+
+  function accAdd(gray, width, height) {
+    return callReader(gray, width, height, (ptr, len, w, h) =>
+      ex.tanec_acc_add(ptr, len, w, h)
+    );
+  }
+
+  function accDecode() {
+    return parseResult(ex.tanec_acc_decode());
+  }
+
+  return { version, readPhoto, readPhotoOpts, accReset, accAdd, accDecode };
 }

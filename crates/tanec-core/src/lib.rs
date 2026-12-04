@@ -12,8 +12,8 @@ pub use codec::{
     BLOCK_LIMIT,
 };
 pub use reader::{
-    read_photo, read_photo_with_options, GrayView, ReadError, ReadOptions, ReadReport, BLOCK_COLS,
-    FRAME_INSET, MIN_MARGIN, PAD, PITCH,
+    read_photo, read_photo_batch, read_photo_with_options, BatchReader, GrayView, ReadError,
+    ReadOptions, ReadReport, BLOCK_COLS, FRAME_INSET, MIN_MARGIN, PAD, PITCH,
 };
 pub use syncband::{
     end_band, number_field_rows, read_number_field, start_band, sync_band, timing_row, COLS,
